@@ -52,7 +52,7 @@ Deep architecture/operational detail lives in topic-specific files. **Read the r
 ## API Access
 - **Token**: `root@pam!claude-mcp` — **privsep ON** (2026-07-04); scoped to custom role `ClaudeMCP` at `/` = 6 privs only: `VM.Audit VM.PowerMgmt VM.Snapshot VM.Snapshot.Rollback Sys.Audit Datastore.Audit`. No longer root-equivalent. Covers the 14 REST-API tools; the 4 SSH-based tools (`exec_command`, `list_docker`, `docker_manage`, `docker_run`) use root SSH and bypass this token entirely (tracked as M3b). Renewed by Gavin; expires **2027-12-31**.
 - **Secret**: stored in `.env` (gitignored), ACL locked to `Gavin`+`SYSTEM` only. Rotating requires `pveum user token remove`+`add` (mints a new secret) then update `.env` → restart MCP session.
-- **SSL**: self-signed cert — requires `NODE_TLS_REJECT_UNAUTHORIZED=0`
+- **SSL**: TLS is verified against the PVE root CA (`proxmox/certs/pve-root-ca.pem`, public) via `PROXMOX_VERIFY_SSL=true` + `NODE_EXTRA_CA_CERTS` in `.mcp.json` since 2026-11-24 (was `NODE_TLS_REJECT_UNAUTHORIZED=0`). After any PVE IP change: fix `/etc/hosts`, `pvecm updatecerts --force`, restart pveproxy (cert SANs come from /etc/hosts).
 
 ## MCP Server
 - TypeScript MCP server at `src/index.ts` wrapping Proxmox REST API + SSH

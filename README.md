@@ -28,7 +28,7 @@ npm install
 npm run build      # tsc -> dist/index.js
 ```
 
-The server is configured in `.mcp.json` and needs a `.env` (not committed) providing the Proxmox API token. A self-signed cert on the Proxmox host requires `NODE_TLS_REJECT_UNAUTHORIZED=0` (already set in `.mcp.json`).
+The server is configured in `.mcp.json` and needs a `.env` (not committed) providing the Proxmox API token. TLS is verified: `.mcp.json` sets `PROXMOX_VERIFY_SSL=true` and `NODE_EXTRA_CA_CERTS` to the PVE root CA in `certs/pve-root-ca.pem` (public certificate). The `.env` value of `PROXMOX_VERIFY_SSL` is overridden by `.mcp.json`.
 
 Create your own `.env` from this shape:
 
