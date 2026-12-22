@@ -35,7 +35,9 @@ FAE practice lab deployer (run on the Proxmox host)
   ./deploy.sh break   [lab1|lab2|lab3|lab4|all]   re-inject faults (no snapshot)
   ./deploy.sh reset   [lab1|lab2|lab3|lab4|all]   roll back to the armed broken state
   ./deploy.sh keys    [lab1|lab2|lab3|lab4|all]   re-seed fae's authorized_keys from the host
-  ./deploy.sh status                               containers, snapshot + live fault state
+  ./deploy.sh verify  [lab1|lab2|lab3|lab4|all] [--expect armed|fixed|report]
+                                                   per-fault live/boot state, read-only (see verify.sh)
+  ./deploy.sh status                               containers, snapshot, mgmt path + per-fault state
   ./deploy.sh destroy [lab1|lab2|lab3|lab4|all]   remove lab containers
 
 Labs:  lab1 = broken router      (CT 201/202, vmbr1)
@@ -115,6 +117,9 @@ create_ct() {
 
   if ct_exists "$id"; then
     warn "CT $id already exists — skipping create (use 'destroy' first to rebuild)"
+    # In-place re-arm keeps the CT's NICs, so refuse if they no longer match LAB_SPEC
+    # (read-only `pct config`); a silently stale bridge/IP would be re-armed and snapshotted.
+    check_ct_nics "$id" "$mgmt" "$br" "$cidr" || return 1
     # A partially-created lab2 CT would otherwise be unrepairable by re-running
     # deploy: create_ct returned before ever applying the passthrough. (D9)
     if [ "$lab" = "lab2" ]; then
@@ -147,11 +152,28 @@ create_ct() {
   ok "created CT $id ($name)"
 }
 
+# Read-only: does an existing CT's net0/net1 still match its LAB_SPEC row?
+check_ct_nics() {
+  local id="$1" mgmt="$2" br="$3" cidr="$4" cfg n0 n1 bad=0
+  assert_safe_ctid "$id"
+  cfg="$(pct config "$id" </dev/null 2>/dev/null)" || { err "CT $id: cannot read its config"; return 1; }
+  n0="$(printf '%s\n' "$cfg" | grep '^net0:')"
+  n1="$(printf '%s\n' "$cfg" | grep '^net1:')"
+  n0="${n0},"; n1="${n1},"   # so the last field is delimited like the others
+  case "$n0" in *"bridge=${MGMT_BRIDGE},"*"ip=${mgmt}/24,"*|*"ip=${mgmt}/24,"*"bridge=${MGMT_BRIDGE},"*) : ;; *) err "CT $id: net0 does not match spec (want bridge=${MGMT_BRIDGE} ip=${mgmt}/24): ${n0:-<none>}"; bad=1 ;; esac
+  if [ "$br" != "-" ]; then
+    case "$n1" in *"bridge=${br},"*|*"bridge=${br}") : ;; *) err "CT $id: net1 does not match spec (want bridge=${br}): ${n1:-<none>}"; bad=1 ;; esac
+    case "$n1" in *"ip=${cidr},"*|*"ip=${cidr}") : ;; *) err "CT $id: net1 ip does not match spec (want ip=${cidr}): ${n1:-<none>}"; bad=1 ;; esac
+  fi
+  return "$bad"
+}
+
 # PVE stores snapshots as [snapname] sections AFTER the live config, so a blind
 # append would write these keys into a snapshot stanza where they do nothing.
 # Insert before the first section header instead. (D4)
 add_tun_passthrough() {
-  local id="$1" conf="/etc/pve/lxc/${id}.conf" tmp rc=0
+  local id="$1" conf tmp rc=0
+  conf="/etc/pve/lxc/${id}.conf"
   assert_safe_ctid "$id"
   [ -f "$conf" ] || { err "CT $id: config $conf not found"; return 1; }
   grep -q 'devices.allow: c 10:200' "$conf" 2>/dev/null && return 0
@@ -248,7 +270,15 @@ deploy_lab() {
   seed_keys "$target" || warn "key seeding had failures — password fallback (faelab123) still works"
 
   if break_lab "$target"; then
-    snapshot_lab "$target" || rc=1
+    # Never bake a lab into the reset point unless every fault is provably live,
+    # boot-persistent and the symptom reproduces (retry: units/tunnels settle).
+    if verify_armed "$target"; then
+      snapshot_lab "$target" || rc=1
+    else
+      err "faults are NOT all armed for '$target' - NOT snapshotting (a bad baseline would be baked in)."
+      err "inspect: $0 verify $target ; then: $0 break $target && $0 deploy $target"
+      return 1
+    fi
   else
     err "faults did not arm cleanly for '$target' — NOT snapshotting."
     err "fix the errors above, then: $0 break $target && $0 deploy $target"
@@ -304,6 +334,32 @@ seed_keys() {
   return $rc
 }
 
+# ---------------- scrub / verify helpers ----------------
+# The learner has sudo, so this is not a security boundary - it only stops the
+# injector and setup sources sitting in /root under their own names. Re-arming is
+# by snapshot rollback or a fresh `deploy`/`break` (both push the scripts again),
+# so the guests never need these files.
+scrub_ct() {
+  local id="$1"
+  assert_safe_ctid "$id"
+  pct exec "$id" -- rm -f /root/break.sh /root/setup.sh /root/gen-syslog.sh </dev/null >/dev/null 2>&1
+}
+
+# verify.sh --expect armed, retried: boot units and tunnels need a few seconds to settle.
+verify_armed() {
+  local target="$1" i out
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    if out=$(bash "$SCRIPT_DIR/verify.sh" "$target" --expect armed --brief 2>&1); then
+      printf '%s\n' "$out"
+      ok "verify: every fault armed (live + boot) and the symptom reproduces for '$target'"
+      return 0
+    fi
+    [ "$i" -lt 12 ] && sleep 5
+  done
+  bash "$SCRIPT_DIR/verify.sh" "$target" --expect armed
+  return 1
+}
+
 # ---------------- break ----------------
 break_lab() {
   local target="$1" rows id name lab role mgmt br cidr dir rc=0
@@ -315,10 +371,14 @@ break_lab() {
       log "CT $id ($lab): no break.sh — nothing to arm (by design)"
     else
       log "CT $id: arming faults ($lab role=$role)"
-      ct_run_script "$id" "$dir/break.sh" /root/break.sh "$role" \
-        && ok "CT $id faults armed" || { err "CT $id break.sh FAILED"; rc=1; }
+      if ct_run_script "$id" "$dir/break.sh" /root/break.sh "$role"; then
+        ok "CT $id faults armed"
+      else
+        err "CT $id break.sh FAILED"; rc=1
+      fi
     fi
     assert_mgmt_intact "$id" "$mgmt" || rc=1
+    scrub_ct "$id"
   done <<< "$rows"
   return $rc
 }
@@ -363,6 +423,15 @@ reset_lab() {
   # to password-only auth. Re-seed after every reset so a rollback can never
   # cost you your key.
   seed_keys "$target" || warn "key re-seed after reset had failures — password fallback (faelab123) still works"
+
+  # A rollback only restores the disk. The faults come back through each lab's boot
+  # path, so prove they really re-armed instead of trusting the rollback's exit code.
+  if [ "$rc" -eq 0 ]; then
+    if verify_armed "$target"; then :; else
+      err "reset finished but the lab is NOT fully armed - do not hand it out (see verify output above)"
+      rc=1
+    fi
+  fi
   return $rc
 }
 
@@ -387,43 +456,34 @@ destroy_lab() {
 }
 
 # ---------------- status ----------------
-# SNAP (a reset point exists) and FAULTS (the lab is currently broken) are
-# different questions. Reporting only the former showed ARMED=yes even after a
-# learner had fixed everything. (D12)
-faults_live() {
-  local id="$1" lab="$2" role="$3"
-  case "${lab}:${role}" in
-    # lab1 v2 signatures: tc netem/pfifo qdisc on A, ICMP drop rule on B.
-    lab1:a) pct exec "$id" -- tc qdisc show dev eth1 </dev/null 2>/dev/null | grep -qE 'netem|pfifo' ;;
-    lab1:b) pct exec "$id" -- bash -c 'nft list ruleset 2>/dev/null | grep -q "echo-request" || iptables -S 2>/dev/null | grep -qi "icmp"' </dev/null 2>/dev/null ;;
-    lab2:a) [ "$(pct exec "$id" -- cat /proc/sys/net/ipv4/ip_forward </dev/null 2>/dev/null)" = "0" ] ;;
-    lab2:b) pct exec "$id" -- ip link show eth1 </dev/null 2>/dev/null | grep -q 'mtu 1400' ;;
-    lab4:a) pct exec "$id" -- bash -c 'grep -rq "^listen-address=127.0.0.1" /etc/dnsmasq.d/ 2>/dev/null' </dev/null 2>/dev/null ;;
-    lab4:b) pct exec "$id" -- grep -q 'plant.northstar.example' /etc/hosts </dev/null 2>/dev/null ;;
-    *) return 2 ;;   # lab3 has no faults by design
-  esac
-}
-
+# SNAP (a reset point exists), MGMT (lifeline intact) and the per-fault block are
+# separate questions. The per-fault block comes from verify.sh (read-only): for each
+# fault it shows live and boot state as armed (still broken) or fixed. It is a state
+# report, not a grade: "done" is `verify --expect fixed` exiting 0, which also needs
+# the fix to survive a reboot and the ticket symptom to be gone.
 status() {
-  printf '\n%-6s %-16s %-6s %-16s %-9s %-6s %-8s %s\n' CTID NAME LAB MGMT_IP STATE SNAP FAULTS MGMT
-  printf '%s\n' "--------------------------------------------------------------------------------------------"
-  local id name lab role mgmt br cidr st snap fl mg
+  printf '\n%-6s %-16s %-6s %-16s %-9s %-6s %s\n' CTID NAME LAB MGMT_IP STATE SNAP MGMT
+  printf '%s\n' "----------------------------------------------------------------------------"
+  local id name lab role mgmt br cidr st snap mg lab_seen=""
   while IFS='|' read -r id name lab role mgmt br cidr; do
     [ -n "${id:-}" ] || continue
     if ct_exists "$id"; then
       st="$(pct status "$id" </dev/null 2>/dev/null | awk '{print $2}')"
       snap_present "$id" && snap=yes || snap=no
       if [ "$st" = "running" ]; then
-        faults_live "$id" "$lab" "$role"; case $? in
-          0) fl=armed ;; 1) fl=FIXED ;; *) fl=n/a ;;
-        esac
         assert_mgmt_intact "$id" "$mgmt" >/dev/null 2>&1 && mg=OK || mg=BROKEN
-      else fl=--; mg=--; fi
+      else mg=--; fi
     else
-      st=absent; snap=--; fl=--; mg=--
+      st=absent; snap=--; mg=--
     fi
-    printf '%-6s %-16s %-6s %-16s %-9s %-6s %-8s %s\n' "$id" "$name" "$lab" "$mgmt" "$st" "$snap" "$fl" "$mg"
+    printf '%-6s %-16s %-6s %-16s %-9s %-6s %s\n' "$id" "$name" "$lab" "$mgmt" "$st" "$snap" "$mg"
+    case " $lab_seen " in *" $lab "*) ;; *) lab_seen="$lab_seen $lab" ;; esac
   done <<< "$(spec_rows all)"
+  printf '\nPer-fault state (armed = still broken, fixed = no longer broken; a boot value that\n'
+  printf 'differs, e.g. fixed/boot:armed, means the fix would not survive a reboot; ERR = probe failed):\n'
+  for lab in $lab_seen; do
+    bash "$SCRIPT_DIR/verify.sh" "$lab" --expect report --brief 2>&1 | sed 's/^/  /'
+  done
   printf '\nSSH: ssh fae@<MGMT_IP>   (reachable over Tailscale via the subnet route)\n\n'
 }
 
@@ -435,6 +495,7 @@ case "$cmd" in
   reset)   validate_target "$target"; preflight "$target" light; reset_lab   "$target" ;;
   keys)    validate_target "$target"; preflight "$target" light; seed_keys   "$target" ;;
   destroy) validate_target "$target"; preflight "$target" light; destroy_lab "$target" ;;
+  verify)  validate_target "$target"; shift; [ "$#" -eq 0 ] || shift; bash "$SCRIPT_DIR/verify.sh" "$target" "$@" ;;
   status)  preflight all light; status ;;
   *) usage; exit 1 ;;
 esac

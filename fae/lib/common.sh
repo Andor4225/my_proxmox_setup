@@ -26,7 +26,7 @@ die()  { err "$*"; exit 1; }
 # ---------- safety ----------
 # Guests that must NEVER be touched by this deployer. A typo in a CTID argument
 # must not be able to destroy the production web server or the VM templates.
-PROTECTED_IDS="100 300 900 901"
+PROTECTED_IDS="100 300 900 901 211 212 213 214 215 240 241"
 LAB_IDS="201 202 203 204 205 206 207"
 
 assert_not_protected() {
@@ -71,10 +71,10 @@ ct_running() { assert_safe_ctid "$1"; [ "$(pct status "$1" </dev/null 2>/dev/nul
 ct_start_wait() {
   # Fresh containers accept `pct start` well before init is ready, so poll
   # `pct exec true` rather than sleeping a fixed amount.
-  local id="$1" i
+  local id="$1"
   assert_safe_ctid "$id"
   ct_running "$id" || pct start "$id" </dev/null >/dev/null 2>&1
-  for i in $(seq 1 30); do
+  for _ in $(seq 1 30); do
     pct exec "$id" -- true </dev/null >/dev/null 2>&1 && return 0
     sleep 2
   done
@@ -82,11 +82,11 @@ ct_start_wait() {
 }
 
 ct_stop_wait() {
-  local id="$1" i
+  local id="$1"
   assert_safe_ctid "$id"
   ct_running "$id" || return 0
   pct stop "$id" </dev/null >/dev/null 2>&1
-  for i in $(seq 1 20); do
+  for _ in $(seq 1 20); do
     ct_running "$id" || return 0
     sleep 1
   done
@@ -117,7 +117,7 @@ assert_mgmt_intact() {
   local id="$1" expected_ip="$2" out routes n_def bad_def
   assert_safe_ctid "$id"
 
-  out=$(pct exec "$id" -- ip -4 addr show dev "$MGMT_IF" </dev/null 2>/dev/null) \
+  out=$(timeout -k 5 30 pct exec "$id" -- ip -4 addr show dev "$MGMT_IF" </dev/null 2>/dev/null) \
     || { err "CT $id: cannot read $MGMT_IF"; return 1; }
   # Compare the address field exactly rather than substring-matching anywhere in
   # `ip addr` output (which would also match a brd field or a secondary addr).
@@ -130,7 +130,7 @@ assert_mgmt_intact() {
   # matching default exists — it says nothing about a SECOND default route (say
   # via eth1 with a lower metric) that would actually win and sever SSH. So
   # parse every default and require exactly one, with the exact gw and dev.
-  routes=$(pct exec "$id" -- ip -4 route show default </dev/null 2>/dev/null) \
+  routes=$(timeout -k 5 30 pct exec "$id" -- ip -4 route show default </dev/null 2>/dev/null) \
     || { err "CT $id: cannot read routing table"; return 1; }
   n_def=$(printf '%s\n' "$routes" | grep -c '^default') || true
   if [ "${n_def:-0}" -ne 1 ]; then

@@ -14,8 +14,20 @@ Deep architecture/operational detail lives in topic-specific files. **Read the r
 | DFW AgentOps (website + VM templates) | _(kept in local tree, not committed)_ | Touching CT 300, dfwagentops.com deploy pipeline, or templates 900/901 |
 | Windows backups | `windows-backup.md` + `plans/windows-backup-runbook.md` | Touching Samba shares or backup infrastructure |
 
+## Project Skills (`.claude/skills/`, added 2026-11-27)
+
+These skills are project-scoped and Syncthing-synced, but NOT in git (`.claude/` is gitignored). Invoke the matching one before doing its kind of work:
+
+| Skill | Use for |
+|---|---|
+| `pve-health` | "Full health check / is pve OK". It runs a read-only `scripts/pve-health.sh` over SSH (~52 checks; UNKNOWN never counts as OK) and compares the result with `baseline.md`. It never re-runs `backup-health-check.sh`. |
+| `pve-deploy` | Pushing `scripts/` or `systemd/` changes to the host. Gates: dual review, Gavin's explicit approval, updater idle and outside the 6th/20th window. Uses the helper `scripts/deploy-to-pve.sh` (stage → host tests → install → sha256 + exec-bit check → reload/catch-up check). Start with `--dry-run`. |
+| `pve-guest-builder` | Planning or creating any new CT/VM: CTID/IP allowlists, unprivileged defaults, an explicit `--nameserver`, the lxc-gotchas checklist, and the read-only `scripts/ctid-preflight.sh`. |
+| `fae-lab-coach` | Coaching an FAE lab spoiler-free (hint ladder, method, debrief), or DESIGNING new FAE labs (quality bar, blind-design option). |
+| `ctf-lab-coach` | DESIGNING/building CTF challenges (quality bar, state-check + human-playtest release gate, scoreboard registration, gap analysis), or coaching a player spoiler-free. |
+
 ## Server
-- **Proxmox VE 9.2.32** (running kernel `7.0.14-30-pve`, fallbacks `7.0.14-28-pve`, `7.0.14-3-pve` and `6.17.13-21-pve`; updated 2026-11-20) at `192.168.10.147:8006`
+- **Proxmox VE 9.3.1** (running kernel `7.0.14-35-pve`, previous `7.0.14-32-pve`; updated 2026-12-20) at `192.168.10.147:8006`
 - **Node name**: `pve`
 - **Model**: HP Laptop 15-dw3xxx
 - **CPU**: Intel i3-1115G4 @ 3.00GHz (2 cores / 4 threads, boost 4.1GHz, 28W TDP)
@@ -41,9 +53,10 @@ Deep architecture/operational detail lives in topic-specific files. **Read the r
   - Windows machine (this project's MCP server)
   - OpenClaw container on Pi (`openclaw-container@pi`)
   - Pi host (`andor4225@GsRaspberryPi`)
-  - Ubuntu travel laptop (`dick-turpin@Ubuntu-G7`)
+  - Travel laptop (`dick-turpin@Ubuntu-G7`). The laptop has since been reinstalled as Omarchy, and whether this key is still the one it uses has not been verified.
   - Kali VM (`kali@kali`, ed25519, added 2026-07-28)
-- **Tailscale**: v1.96.4, hostname `proxmox-pve`, IP `100.81.116.89`
+  - NPB7 (`gavin@npb7-agent`, ed25519). From NPB7, `ssh proxmox-pve` (Tailscale) and `ssh root@192.168.10.147` (LAN) both work. The LAN host key was pinned on 2026-11-27, after checking that its fingerprint matched pve's own key and the Tailscale pin.
+- **Tailscale**: v1.104.7 (checked 2026-12-05), hostname `proxmox-pve`, IP `100.81.116.89`
   - Subnet router advertising `192.168.10.0/24` (approved)
   - **Tailscale SSH is disabled** — all SSH goes through OpenSSH for reliable cron auth
   - IP forwarding enabled (`/etc/sysctl.d/99-tailscale.conf`)
@@ -70,14 +83,14 @@ Pre-existing Ubuntu VM with OWASP Juice Shop in Docker. 2 vCPUs, 4GB RAM, 32GB d
 Omarchy 4.0.0 (Arch/Hyprland desktop) try-out VM, created 2026-08-22. UEFI (OVMF, no pre-enrolled SB keys), q35, `cpu host`, 2 cores, 8GB RAM, 64GB disk + 4M EFI on **sata-vmstorage**, virtio-gpu, virtio net on vmbr0. ISO `local:iso/omarchy-4.0.0.iso`. Access the installer via the Proxmox web console (noVNC). ⚠️ No GPU passthrough (host has only Intel iGPU), so Hyprland runs on virtio-gpu software rendering (llvmpipe) and may be sluggish. Excluded from the vzdump backup job (disposable). Boot order `scsi0;ide2` auto-boots the disk once installed.
 
 ### FAE Practice Labs (CTIDs 201–207)
-4 troubleshooting labs for hands-on Linux/networking practice: **lab1** broken router (CT 201/202), **lab2** OpenVPN tunnel failure (CT 203/204), **lab3** raw log playground (CT 205), **lab4** name resolution (CT 206 `lab-dns-a` + CT 207 `lab-dns-b`). Each container is **dual-homed**: `eth0` mgmt on `vmbr0` (`192.168.10.201-207`, Tailscale-reachable, never touched by faults) + `eth1` on an **isolated** bridge (`vmbr1`/`vmbr2`/`vmbr3`, no uplink) where all breakage lives. Deliberately broken; re-arm via snapshot rollback. See `fae/README.md`.
+4 troubleshooting labs for hands-on Linux/networking practice: **lab1** broken router (CT 201/202), **lab2** OpenVPN tunnel failure (CT 203/204), **lab3** raw log playground (CT 205), **lab4** name resolution (CT 206 `lab-dns-a` + CT 207 `lab-dns-b`). Each container is **dual-homed**: `eth0` mgmt on `vmbr0` (`192.168.10.201-207`, Tailscale-reachable, never touched by faults) + `eth1` on an **isolated** bridge (`vmbr1`/`vmbr2`/`vmbr3`, no uplink) where all breakage lives. Deliberately broken; re-arm via snapshot rollback (`deploy.sh reset <lab>` re-checks the faults armed). Check per fault with `bash /root/fae/verify.sh <lab|all> --expect armed|fixed` (read-only, fails closed); `deploy.sh status` is per fault. Hints live only in `SOLUTIONS.md` (4-rung ladders). See `fae/README.md`.
 
 ### CTF Lab (CTIDs 211–215) — **REDEPLOYED 2026-07-28**
-5 Debian 12 containers, 13 flags / 2500 points: web exploitation (211), Linux privesc (212), crypto & forensics (213), network recon (214), scoreboard (215). Static IPs `192.168.10.211-215`.
+5 Debian 12 containers, 13 flags / 2600 points (4 Easy ×100, 5 Medium ×200, 4 Hard ×300; corrected 2026-11-27, it was mis-stated as 2500): web exploitation (211), Linux privesc (212), crypto & forensics (213), network recon (214), scoreboard (215). Static IPs `192.168.10.211-215`.
 
 Rebuilt on **211–215** rather than its original 201–205, which the FAE labs now hold. Containers are **unprivileged with no nesting** (they are deliberately vulnerable and Kali-reachable; a privileged LXC would turn an intended container-root privesc into PVE host root, and this host also runs CT 300 production). `deploy.sh` whitelists only its own five CTIDs and carries an explicit deny list for 100/201-207/300/900/901.
 
-Kali (UniFi `Isol-Net`, VLAN 77) has no LAN path to the CTF by design; see Network / Kali access. Tailscale access needs no change. Deploy: `bash /root/ctf/deploy.sh deploy all`. See `ctf-lab.md`.
+Kali (UniFi `Isol-Net`, VLAN 77) has no LAN path to the CTF by design; see Network / Kali access. Tailscale access needs no change. Deploy: `bash /root/ctf/deploy.sh deploy all`; on EXISTING CTs `deploy <key>` offers to destroy, so update in place with `pct push` + `bash /root/setup.sh` after a snapshot. The shared container root password lives only in `/root/ctf/.root-password` on pve (0600; never in the repo); change it with `deploy.sh rotate-password`. Scoreboard `/reset` needs localhost plus the token in CT 215 `/opt/scoreboard/admin.token`; `/submit` is rate-limited (10/min/IP). Hardened 2026-11-28 (CHANGELOG). See `ctf-lab.md`.
 
 ### DFW AgentOps
 - **Website** — CT 300 at `192.168.10.220` serves `https://dfwagentops.com` via Cloudflare Tunnel
@@ -99,7 +112,7 @@ Two systemd timers run unattended maintenance on the host. Both write to plain l
 | Service | Cadence | What it does |
 |---|---|---|
 | `backup-health-check.timer` | daily ~09:00 (RandomizedDelaySec=300) | Verifies OWC mounts, free space, restic + Veeam freshness, USB errors, and (check 6) whether auto-updates still succeed (WARNs on a missing/stale >20d/bad success marker or a failed updater unit) and whether the post-update guest restore finished (WARNs if the restore list outlives 60 min, or is future-dated). Exit 0/1/2 consumed by OpenClaw → Discord on non-zero. |
-| `proxmox-monthly-update.timer` | 6th & 20th of every month, 02:30 + RandomizedDelaySec=600 (semi-monthly; changed 2026-07-04 from bi-monthly to cut patch latency) | Pre-flight (free space + backup-health-check run with `BHC_SKIP_UPDATER_CHECK=1` + flock on `/var/run/vzdump.lock` + pvesh tasks + **backup-activity gate**) → snapshot all CTs/VMs as `auto_update_YYYY_MM_DD_HHMMSS` (was month-only until 2026-11-20: the 2nd run of a month collided) → `apt full-upgrade -y --force-confold --force-confdef` → reboot only if running kernel ≠ latest installed (first records the running guests + `boot_id` to `/var/lib/proxmox-monthly-update/restore-guests`, merging any unresolved list; fatal with no reboot if that fails; **`proxmox-guest-restore.service`** then restarts them after boot, re-checks all, and archives the list to `.done` only if every one runs) → prune snapshots older than 60 days (only on no-reboot runs). The gate (`check_backup_quiet`, run in pre-flight **and again right before apt**) requires both backup paths to be mounted ext4, then defers only on a file open over SMB (`smbstatus -L --json`, fails closed) or any write under `/mnt/backup-files` / `/mnt/backup-images` in the last 15 min; an idle SMB session no longer blocks (it did, and aborted every run 2026-09-06 to 11-06). Success stamps `/var/lib/proxmox-monthly-update/last-success`. The 02:30 slot is quiet (restic ends by ~02:09). Last run 2026-11-20 (manual rerun after the 02:38 timer run aborted on a snapshot-name collision; kernel reboot + first real guest restore, 16/16). The unit is still named `proxmox-monthly-update.*` (misnomer — twice-monthly). |
+| `proxmox-monthly-update.timer` | 6th & 20th of every month, 02:30 + RandomizedDelaySec=600 (semi-monthly; changed 2026-07-04 from bi-monthly to cut patch latency) | Pre-flight (free space + backup-health-check run with `BHC_SKIP_UPDATER_CHECK=1` and its output in the updater log, not the Pi-polled health log (deployed 2026-12-01) + flock on `/var/run/vzdump.lock` + pvesh tasks + **backup-activity gate**). The health gate is fatal if `backup-health-check.sh` is missing or not executable, in `--dry-run` too (deployed 2026-12-01) → snapshot all CTs/VMs as `auto_update_YYYY_MM_DD_HHMMSS` (was month-only until 2026-11-20: the 2nd run of a month collided) → `apt full-upgrade -y --force-confold --force-confdef` → reboot only if running kernel ≠ latest installed (first records the running guests + `boot_id` to `/var/lib/proxmox-monthly-update/restore-guests`, merging any unresolved list; fatal with no reboot if that fails; **`proxmox-guest-restore.service`** then restarts them after boot, re-checks all, and archives the list to `.done` only if every one runs) → prune snapshots older than 60 days (only on no-reboot runs). The gate (`check_backup_quiet`, run in pre-flight **and again right before apt**) requires both backup paths to be mounted ext4, then defers only on a file open over SMB (`smbstatus -L --json`, fails closed) or any write under `/mnt/backup-files` / `/mnt/backup-images` in the last 15 min; an idle SMB session no longer blocks (it did, and aborted every run 2026-09-06 to 11-06). Success stamps `/var/lib/proxmox-monthly-update/last-success`. The 02:30 slot is quiet (restic ends by ~02:09). Last run 2026-11-20 (manual rerun after the 02:38 timer run aborted on a snapshot-name collision; kernel reboot + first real guest restore, 16/16). The unit is still named `proxmox-monthly-update.*` (misnomer — twice-monthly). |
 
 A **`vzdump` backup job** (pvescheduler, not a systemd timer; added 2026-08-14) also runs unattended: **guests 100/300/900/901 → `sata-backups`**, `mode=snapshot`, `compress=zstd`, **`sun 05:30`**, retention `keep-last=4`. These are the non-reproducible guests (CT 300 production site, VM 100, templates 900/901) — the CTF/FAE labs are excluded since they rebuild from the deploy scripts. `/etc/vzdump.conf` is tuned `zstd: 1` + `bwlimit: 80000` to stay gentle on the 2-core CPU (a full run still briefly hits ~90°C — benign, never throttles). Manage with `pvesh get/set /cluster/backup` or the web UI (Datacenter → Backup). ⚠️ This is the guests' **only real backup** — snapshots (`auto_update_*`) share the guest's disk and don't survive a pool loss.
 
@@ -112,10 +125,11 @@ Disable a timer: `systemctl disable --now <name>.timer`. Re-enable: `systemctl e
 
 ## Network / Kali access
 
-Kali sits on UniFi network **`Isol-Net`, VLAN 77** (`192.168.77.0/24`, network isolation ON); the lab is on **`Trusted`, VLAN 10** (`192.168.10.0/24`). Gateway `192.168.1.1`, UniFi Network 10.6, legacy (rule-based) firewall.
-- **Kali has NO LAN path to the labs, by Gavin's choice (2026-11-10).** `LAN_IN` #20016 `Isol - Block RFC1918` drops Isol-Net → all private IPs, and Isol-Net's **Network Isolation** setting blocks inter-VLAN traffic regardless of custom rules.
+Kali sits on UniFi network **`Isol-Net`, VLAN 77** (`192.168.77.0/24`, network isolation ON); the lab is on **`Trusted`, VLAN 10** (`192.168.10.0/24`). Gateway `192.168.1.1`, UniFi Network 10.6. The firewall is now **zone-based** (seen 2026-11-20). The legacy `LAN_IN` rules were migrated, `rest/firewallrule` is empty, and policies live under `/v2/api/site/default/firewall-policies` (zones under `/firewall/zone`).
+- **Kali has NO LAN path to the labs, by Gavin's choice (2026-11-10).** In the legacy era, rule `LAN_IN` #20016 `Isol - Block RFC1918` dropped Isol-Net → all private IPs. It now exists as a zone policy, and those rule numbers are historical. Isol-Net's **Network Isolation** setting blocks inter-VLAN traffic regardless of custom rules or policies.
 - **What was tried:** an accept rule (#20011, Isol-Net → group `Kali Lab Targets`, above #20016) still saw 0 packets reach `vmbr0`, so isolation wins over custom rules. Gavin kept isolation ON and has deleted that rule (confirmed 2026-11-19). The `Kali Lab Targets` address group (formerly the unused `CTF Lab`) may remain.
-- **To open access later:** isolation must go OFF, with an explicit `LAN_IN` drop of NEW connections into Isol-Net replacing it. That needs Gavin's decision. Never broaden Isol-Net → VLAN 10.
+- **Zone-policy trap:** a policy created through the API is appended AFTER the zone pair's "Drop all other …" policy, so it never matches. The API reorder calls fail (batch-reorder returns HTTP 500; a PUT with `index` is ignored). Gavin drags the policy into place in the UniFi UI, then read the indices back. Save `firewall-policies.json` before any change. (AI_Brain `feedback_unifi_zone_policy_create_appends_after_drop.md`)
+- **To open access later:** isolation must go OFF, with an explicit drop policy for NEW connections into Isol-Net replacing it. That needs Gavin's decision. Never broaden Isol-Net → VLAN 10.
 
 ## Planned (Not Yet Built)
 - Small AD lab: 1 DC + 1 workstation (user needs to provide Windows Server ISO)
@@ -146,6 +160,7 @@ proxmox/                          # This repo (on Windows dev machine)
 │   ├── backup-health-check.sh    # Daily backup health check
 │   ├── proxmox-monthly-update.sh # Semi-monthly automated apt full-upgrade
 │   ├── proxmox-guest-restore.sh  # Post-update-reboot guest restore (run by its systemd unit)
+│   ├── deploy-to-pve.sh          # Deploy helper used by the pve-deploy skill (runs locally, pushes over ssh; --dry-run)
 │   └── tests/                    # test-update-gates.sh + test-guest-restore.sh: bash <test> <scripts-dir>, run on host
 ├── systemd/                      # systemd units (deployed to /etc/systemd/system/)
 │   ├── proxmox-monthly-update.service
@@ -157,7 +172,10 @@ proxmox/                          # This repo (on Windows dev machine)
 │   ├── README.md                 # Teaching guide: access, methodology, per-lab walkthrough
 │   ├── SOLUTIONS.md              # Spoilers — deliberately separate from README
 │   ├── design-spec.md            # Approved design: topology, faults, risks
-│   ├── deploy.sh                 # deploy|break|reset|keys|status|destroy
+│   ├── deploy.sh                 # deploy|break|reset|keys|status|verify|destroy
+│   ├── verify.sh                 # per-fault armed/fixed check (read-only, fail closed)
+│   ├── tests/                    # test-verify.sh (fake pct + mutants), lab3 answer-key test (repo only)
+│   ├── reviews/                  # design reviews (spoiler-free + -SPOILERS siblings)
 │   ├── lib/common.sh             # Host-side helpers + CTID/mgmt-path guards
 │   ├── lab1-broken-router/       # setup.sh, break.sh, FIELD_TICKET.txt
 │   ├── lab2-tunnel-failure/      # setup.sh, break.sh, FIELD_TICKET.txt
@@ -177,6 +195,7 @@ proxmox/                          # This repo (on Windows dev machine)
 - **OpenClaw** a.k.a Payload_Ghost is running on a Raspberry Pi on the same network
 - Has SSH access to Proxmox (`root@192.168.10.147`) via both container and host keys
 - Proxmox health check runs ~3×/day: CPU/NVMe temps, load, RAM, disk, LVM-thin, container/VM status, backup health
+- **Backup-health monitor, every 30 min** (Pi host crontab `*/30 * * * *` → `~/openclaw/scripts/proxmox-backup-health-check.sh`, confirmed 2026-11-27). Over ssh it runs `systemctl start backup-health-check.service` on pve, checks that a NEW run happened (stale ExecMainStatus guard), and alerts on non-zero with the latest START block's WARN/FAIL lines. So the service runs ~48×/day, not just from its 09:00 timer.
 - Reports to user via Discord
 - Alerts immediately on critical thresholds (CPU >85C, NVMe >75C, RAM <4GB, disk >85%, containers down)
 
@@ -185,14 +204,15 @@ proxmox/                          # This repo (on Windows dev machine)
 - **Proxmox**: `proxmox-pve` / `100.81.116.89` — subnet router for `192.168.10.0/24`
 - **Pi**: `gsraspberrypi` / `100.108.179.114`
 - **Windows**: `andor4225` / `100.101.161.87`. `accept-routes` has been **off** since 2026-11-01, so LAN traffic goes out Ethernet and not through pve's subnet route. When it was on, pve dropping off Tailscale black-holed the whole LAN from Windows. Keep it off on home-LAN machines (CHANGELOG 2026-11-01).
-- **Ubuntu travel**: `ubuntu-g7` / `100.87.250.125`
-- **Kali VM**: Not yet on Tailscale — works if VM uses NAT networking through Ubuntu host, otherwise needs its own Tailscale install
+- **NPB7 (Venus)**: `npb7-agent` / `100.110.66.81`. Minisforum mini PC on Ubuntu Server, commissioned 2026-11-23. A Syncthing mirror of the Windows machine for Claude Code/Codex/agy, with git gated by a single-writer lease that Windows holds by default. The proxmox MCP server is installed here. Windows firewall blocks pve → Windows Ollama (11434); only the Pi and NPB7 are allowed (2026-11-27).
+- **Travel laptop (Omarchy)**: `omarchy` / `100.106.54.39`, user `dick-turpin`. It was reinstalled from Ubuntu (`ubuntu-g7`, formerly listed as `100.87.250.125`; that IP is not on the tailnet as of 2026-11-27).
+- **Kali VM**: Not yet on Tailscale — works if VM uses NAT networking through the laptop host, otherwise needs its own Tailscale install
 - **Remote CTF access**: From any Tailscale device, CTF containers are reachable at their LAN IPs (`192.168.10.211-215`) via the subnet route
 - **Remote SSH**: `ssh root@proxmox-pve` or `ssh root@100.81.116.89` — OpenSSH over Tailscale. To add a new device: append its public key to `/root/.ssh/authorized_keys` on Proxmox
 
 ## User Context
 - Intermediate pentester practicing on home lab
 - Uses Kali Linux as attack machine
-- Travels often — accesses lab remotely via Tailscale from Ubuntu laptop + Kali VM
+- Travels often — accesses lab remotely via Tailscale from the Omarchy travel laptop + Kali VM
 - All work is authorized security testing on owned infrastructure
 

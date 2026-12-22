@@ -121,8 +121,9 @@ CONF_CACHE="${DNSMASQ_DIR}/90-plant-cache.conf"     # TTL knobs - ONLY exists wh
 BASE_SCRIPT="/usr/local/sbin/lab4-net.sh"
 BASE_UNIT="lab4-net.service"
 BASE_UNIT_PATH="/etc/systemd/system/${BASE_UNIT}"
-FAULT_SCRIPT="/usr/local/sbin/lab4-faults.sh"
-FAULT_UNIT="lab4-faults.service"
+FAULT_SCRIPT="/usr/local/sbin/plant-name-profile.sh"
+FAULT_UNIT="plant-name-profile.service"
+OLD_UNIT="lab4-faults.service"; OLD_SCRIPT="/usr/local/sbin/lab4-faults.sh"
 FAULT_UNIT_PATH="/etc/systemd/system/${FAULT_UNIT}"
 
 DHCLIENT_CONF="/etc/dhcp/dhclient.conf"
@@ -131,7 +132,8 @@ DHCLIENT_HOOK="/etc/dhcp/dhclient-enter-hooks.d/lab4-eth1-safety"
 DHCLIENT_LEASES="/var/lib/dhcp/dhclient.eth1.leases"
 
 TICKET_FILE="/root/FIELD_TICKET.txt"
-HOSTS_FAULT_TAG="LAB4-FAULT"
+HOSTS_FAULT_TAG="vendor-commissioning"
+OLD_HOSTS_TAG="LAB4-FAULT"
 
 VERIFY_FAILED=0
 ok()   { echo "[OK]   $*"; }
@@ -365,15 +367,17 @@ if [ -f "$FAULT_UNIT_PATH" ]; then
     echo "    removed ${FAULT_UNIT}"
 fi
 rm -f "$FAULT_SCRIPT"
+systemctl disable --now "$OLD_UNIT" >/dev/null 2>&1 || true
+rm -f "/etc/systemd/system/${OLD_UNIT}" "$OLD_SCRIPT"
 systemctl daemon-reload >/dev/null 2>&1 || true
 
 # 7b. Fault 2 residue: the tagged /etc/hosts line.
 #     Matched on the tag, not on the name, so we can never delete a legitimate
 #     entry. Rewritten via a temp file + mv so a crash mid-write cannot leave a
 #     truncated /etc/hosts (which would break sudo hostname lookups).
-if [ -f /etc/hosts ] && grep -q "$HOSTS_FAULT_TAG" /etc/hosts 2>/dev/null; then
+if [ -f /etc/hosts ] && grep -q -e "$HOSTS_FAULT_TAG" -e "$OLD_HOSTS_TAG" /etc/hosts 2>/dev/null; then
     HOSTS_TMP="$(mktemp /etc/hosts.lab4.XXXXXX)"
-    if grep -v "$HOSTS_FAULT_TAG" /etc/hosts > "$HOSTS_TMP" && [ -s "$HOSTS_TMP" ]; then
+    if grep -v -e "$HOSTS_FAULT_TAG" -e "$OLD_HOSTS_TAG" /etc/hosts > "$HOSTS_TMP" && [ -s "$HOSTS_TMP" ]; then
         chmod 644 "$HOSTS_TMP"
         mv -f "$HOSTS_TMP" /etc/hosts
         echo "    removed tagged fault line(s) from /etc/hosts"
@@ -1360,7 +1364,7 @@ if [ -e "$FAULT_UNIT_PATH" ] || [ -e "$FAULT_SCRIPT" ]; then
 else
     ok "fault persistence removed"
 fi
-if grep -q "$HOSTS_FAULT_TAG" /etc/hosts 2>/dev/null; then
+if grep -q -e "$HOSTS_FAULT_TAG" -e "$OLD_HOSTS_TAG" /etc/hosts 2>/dev/null; then
     bad "/etc/hosts still contains a tagged fault entry"
 else
     ok "/etc/hosts has no tagged fault entry"
@@ -1494,8 +1498,8 @@ echo ""
 if [ "$VERIFY_FAILED" -eq 0 ]; then
     echo "=============================================================="
     echo " Setup complete for role '${ROLE}'. Baseline is the WORKING state."
-    echo " Arm the lab with: bash /root/break.sh ${ROLE}"
-    echo " Reset at any time by re-running: bash /root/setup.sh ${ROLE}"
+    echo " Arm the lab with: deploy.sh break lab4 (on the Proxmox host)"
+    echo " Reset at any time with: deploy.sh reset lab4 (on the Proxmox host)"
     echo "=============================================================="
     exit 0
 else

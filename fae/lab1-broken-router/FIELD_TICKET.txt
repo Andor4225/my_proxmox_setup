@@ -11,6 +11,9 @@ QUEUE          : Network Operations -> Field Services
 REPORTER       : Marcus Ivey, Shift Lead - Building 4, Line 3
 CONTACT        : ext. 4438 / mivey@northstar-logistics.example
 ASSIGNED TO    : (you)
+OBJECTIVE      : Restore plant-segment connectivity (layered network triage)
+DIFFICULTY     : 4/5 (see README rubric)
+TIME-BOX       : 60 minutes
 
 --------------------------------------------------------------------------------
 AFFECTED SYSTEMS
@@ -40,41 +43,24 @@ HOW TO CONNECT
 --------------------------------------------------------------------------------
 USER COMPLAINT (verbatim from reporter)
 --------------------------------------------------------------------------------
-  "Ping stopped working between the two controllers.
+  "The two line controllers stopped talking to each other overnight.
 
   I came in at 06:00 and the Line 3 status board was still showing yesterday
-  evening's counts. First thing I do when the board goes stale is ping the other
-  controller, and it just sits there. Nothing comes back. Zero received, either
-  direction - I tried it from A to 10.10.10.20 and from B to 10.10.10.10 and
-  they both do the same nothing.
+  evening's counts. The plant monitor has both controllers marked unreachable
+  from each other. First thing I do when the board goes stale is ping the other
+  controller, and it just sits there. Nothing comes back, from A to 10.10.10.20
+  or from B to 10.10.10.10.
 
-  Here is the part I do not understand. The night shift ran the log pull off
-  Controller A over to Controller B at some point after 22:00 and as far as I
-  can tell that finished fine - the file is sitting on B this morning with last
-  night's timestamp on it. So the two of them were still talking at some point
-  overnight, but now I cannot get a ping through at all. Unless somebody copied
-  that file by hand, which I doubt at 22:00.
-
-  I also want to say that at one point this morning I thought I got a ping to go
-  through one way and not the other, but I had four windows open and I have been
-  up since 04:00, so do not take my word on that. Test it yourself.
-
-  Both boxes are up. I can log into both of them from my desk with no trouble at
-  all, so it is not a dead box. It is just the plant segment between the two of
-  them."
+  I can log into both boxes from my desk with no trouble at all, so it is not a
+  dead box. It is just the plant segment between the two of them. I have been
+  up since 04:00 so I cannot tell you what exactly I typed in which window.
+  Please do not take my word on any detail, test it yourself."
 
 --------------------------------------------------------------------------------
 SYMPTOMS OBSERVED / TRIAGE ALREADY PERFORMED BY REPORTER
 --------------------------------------------------------------------------------
   * Ping A -> 10.10.10.20 : nothing returned.
   * Ping B -> 10.10.10.10 : nothing returned.
-  * Reporter's claim that a ping succeeded in ONE direction this morning is
-    explicitly unreliable (his words). Do not build on it - but do not dismiss
-    it either. Re-test both directions yourself and record what you actually
-    observe, in writing, at every stage.
-  * Reporter states a file transfer from Container-A to Container-B completed
-    successfully overnight. Timestamp on the file supports this. He cannot say
-    whether ping was working at that time.
   * Both hosts remain fully reachable over management the entire time.
   * Reporter rebooted BOTH containers at 06:30. No change - the problem came
     back exactly the same after the reboot.
@@ -92,9 +78,8 @@ SYMPTOMS OBSERVED / TRIAGE ALREADY PERFORMED BY REPORTER
 --------------------------------------------------------------------------------
 SCOPE OF WORK
 --------------------------------------------------------------------------------
-  1. Restore bidirectional reachability between 10.10.10.10 and 10.10.10.20 -
-     and be able to state, with evidence, exactly WHICH kinds of traffic were
-     failing and which were not before you started.
+  1. Restore bidirectional reachability between 10.10.10.10 and 10.10.10.20.
+     State, with evidence, what you observed before you changed anything.
   2. Verify the fix survives a reboot of both containers. The reporter already
      rebooted once and the fault came back; if your fix does not outlive a
      reboot you have not fixed it.
@@ -110,9 +95,7 @@ NOTES
   you find may only change the symptom rather than clear it. The reporter is not
   a network person; his description reflects what he could see from the surface.
 
-  Work the layers in order, re-test after every single change, and do not
-  conclude that a path is dead because one tool says so. Confirm a negative with
-  a second, independent tool before you act on it.
+  Work the layers in order and re-test after every single change.
 
 ================================================================================
                         END OF TICKET  -  NSL-49206

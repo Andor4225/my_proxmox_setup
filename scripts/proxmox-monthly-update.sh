@@ -206,16 +206,25 @@ if [ -z "${var_avail_gb:-}" ] || [ "$var_avail_gb" -lt "$MIN_VAR_GB" ]; then
 fi
 ok "/var has ${var_avail_gb}GB free"
 
-# Backup health — refuse to upgrade if the backup system is degraded
-if [ -x "$HEALTH_CHECK" ]; then
+# Backup health — refuse to upgrade if the backup system is degraded, OR if the
+# gate itself cannot run (script missing, not a regular file, not executable):
+# an unverifiable backup state is not a healthy one (fail closed, decided
+# 2026-12-01; it used to warn and upgrade anyway). This runs before the
+# --dry-run exit, so a dry run reports the same fatal and exits 1, changing nothing.
+if [ ! -f "$HEALTH_CHECK" ] || [ ! -x "$HEALTH_CHECK" ]; then
+  fatal "$HEALTH_CHECK missing or not an executable file — cannot verify backup health, refusing to upgrade"
+else
   # Skip ITS auto-update check: a failed previous run would otherwise make the
   # health check fail, which would block this run forever.
-  if ! BHC_SKIP_UPDATER_CHECK=1 "$HEALTH_CHECK" >/dev/null 2>&1; then
-    fatal "backup-health-check failed — refusing to upgrade with broken backup state (see /var/log/backup-health-check.log)"
+  # BHC_LOG=$LOG: this run logs into the updater's own log, NOT the default
+  # /var/log/backup-health-check.log. The Pi monitor starts the health service
+  # every 30 min and alerts on the LATEST START block of that file; an updater
+  # block appended at the same moment (02:30 + jitter on update days) would be
+  # read as the Pi's own run. If $LOG were unwritable the script already exited.
+  if ! BHC_SKIP_UPDATER_CHECK=1 BHC_LOG="$LOG" "$HEALTH_CHECK" >/dev/null 2>>"$LOG"; then
+    fatal "backup-health-check failed — refusing to upgrade with broken backup state (details above in $LOG)"
   fi
   ok "backup health check passed"
-else
-  warn "$HEALTH_CHECK not found or not executable — skipping backup health gate"
 fi
 
 # In-flight Proxmox backup (vzdump)? vzdump is a Perl script
@@ -232,8 +241,8 @@ ok "no vzdump in flight"
 # backup_activity for why idle sessions don't count. Called twice: here, and again
 # right before apt (a backup could start while the snapshots run). Each mount must
 # be the REAL ext4 disk: an absent OWC drive leaves a bare directory behind, which
-# would otherwise scan as "quiet" (the health check catches that too, but it is
-# skipped with only a warning if missing). smbstatus rc is captured separately so
+# would otherwise scan as "quiet" (the health check catches that too, but this
+# does not rely on it). smbstatus rc is captured separately so
 # a smbstatus failure fails CLOSED.
 check_backup_quiet() {
   local d fstype smb_json smb_rc activity activity_rc

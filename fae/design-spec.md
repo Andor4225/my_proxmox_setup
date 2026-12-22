@@ -1,7 +1,23 @@
-# FAE Practice Labs — Design Spec
+# FAE Practice Labs - Design Spec
 
-**Date:** 2026-07-04 · **Status:** Approved, in build
-**Goal:** Three isolated, re-armable Proxmox LXC labs for practicing hands-on Linux, networking, and troubleshooting for a Field Application Engineer role. Accessed remotely over Tailscale from an Ubuntu machine.
+**Status:** current as of 2026-11-28 (originally approved 2026-07-04; refreshed after the 2026-11-27 design review).
+**Goal:** Isolated, re-armable Proxmox LXC labs for practising hands-on Linux, networking and troubleshooting for an FAE role, accessed over Tailscale.
+
+## 0. Current state (supersedes the original sections where they differ)
+
+- **Four labs, CT 201-207.** Lab1 broken router (CT 201/202, vmbr1, 10.10.10.0/24), lab2 OpenVPN tunnel (CT 203/204, vmbr2, 10.20.20.0/24), lab3 log playground (CT 205, no lab bridge), lab4 name resolution + DHCP (CT 206/207, vmbr3, 10.40.40.0/24, zone `plant.northstar.example`). Mgmt `192.168.10.201-207` on vmbr0.
+- **Lab1 is fault set v2** (v1 netmask/next-hop/ARP is retired, kept as `break-v1.sh`): an egress drop on A's lab NIC (qdisc layer), a strict reverse-path-filter plus fwmark-keyed policy lookup on B (routing-decision layer), and an ICMP-only input filter on B (filter layer). Found, in order, with `tc`, kernel log/counters + `ip rule`, `nft`.
+- **Lab4** (added 2026-07-21): resolver bound to loopback + a port-53 drop on the lab NIC (server), a stale static host entry on the client that beats DNS via NSS order, and a wrong A record plus an inflated cache TTL (server). The faulted dnsmasq config keeps the DHCP stanza and leaves the original scoping line as a comment, so the whole fix is deducible in-lab.
+- **Lab2 faults** as in section 3 (forwarding, return route, MTU stack). Its ticket now describes the symptoms of the full stack.
+- **Per-lab metadata:** objective (mapped job skill), difficulty 1-5 (layers, tool variety, red herrings, persistence traps) and time-box live in README and in each ticket header: lab1 4/5 60 min, lab2 3/5 60 min, lab3 2/5 90 min, lab4 3/5 60 min.
+- **Hints:** README holds no hints. SOLUTIONS.md holds a four-rung ladder per fault (method, evidence source, component, reveal) and a parser-method ladder plus a generated answer key for lab3.
+- **Verification:** `verify.sh <lab> --expect armed|fixed|report` (also `deploy.sh verify`) runs read-only per-fault probes from the host, live and boot, plus the ticket symptom, and mgmt. Fail closed. `deploy` refuses to snapshot a lab that is not fully armed; `reset` re-verifies after the rollback and exits non-zero otherwise. `status` shows per-fault state, not a single "FIXED" flag. Tests: `tests/test-verify.sh` (fake `pct`, plus mutants that must be killed) and `tests/test-lab3-key.sh`.
+- **Persistence design (decision for the review's item 7):** lab2 persists via realistic config (sysctl.d, openvpn.conf, a state file read by the net-prep unit). Lab1 and lab4 persist via ONE boot-time oneshot per box, deliberately kept (a durable config source does not exist for the qdisc / policy rule / `/etc/hosts` on this platform because PVE rewrites `/etc/network/interfaces` and `/etc/hosts` at every container start). The units carry plausible system names (`plant-segment-profile`, `plant-name-profile`), the generated scripts have their comment blocks stripped, and a learner finds them by asking what runs at boot. Documented in SOLUTIONS.
+- **Guest hygiene:** `/root/break.sh`, `/root/setup.sh`, `/root/gen-syslog.sh` are removed after arming (re-arm is snapshot rollback or a fresh `deploy`). `fae` keeps full sudo (needed to fix the labs), so this hides nothing from a determined learner; it only removes the obvious names. Lab3 keeps `/usr/local/sbin/gen-syslog.sh` because the brief documents regeneration.
+- **Mgmt guards:** every `break.sh` ends with an exactly-one-default-via-eth0 guard (lab2's was upgraded to match the host-side `assert_mgmt_intact`); `verify.sh` re-checks mgmt from the host for every CT.
+- **Lab3 determinism:** the generator uses a portable LCG instead of awk's `rand()`, so the dataset is byte-identical on mawk and gawk.
+
+The sections below are the original July design and are kept for rationale; where they differ (Lab1 faults, three labs, two bridges, 10,000 lines), section 0 wins.
 
 ---
 

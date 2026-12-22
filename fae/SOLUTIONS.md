@@ -1,10 +1,11 @@
 # SOLUTIONS — spoilers ahead
 
-> ## 🛑 STOP
+> ## STOP
 >
-> This file contains the complete answers. Each lab teaches you exactly once — reading this first spends that for nothing.
+> This file contains the complete answers. Each lab teaches you exactly once; reading it first spends that for nothing.
 >
-> If you're stuck, use the **progressive hints in [README.md](README.md)** instead. They narrow the search without handing over the answer. Come back here only to check your work, or to read the *why* after you've solved it.
+> If you are stuck, use the **hint ladder** under each lab below, **one rung at a time**, and stop as soon as you are unstuck. The ladder per fault is: (1) a method nudge, (2) an evidence source, (3) which component, (4) the reveal step. Everything below the ladder in a lab section is the full answer.
+> Come back to the full sections only to check your work or to read the *why* after you have solved it.
 
 ---
 
@@ -22,7 +23,37 @@
 | 2 | CT 202 (B) | Strict `rp_filter` + an nft-set **fwmark** steering A's source into policy table 100 (`10.10.10.10 dev lo`) | `dmesg` martians + `sysctl` |
 | 3 | CT 201 (A) | `tc` netem qdisc discarding **100% of egress** on eth1 | `tc qdisc show` |
 
-Deliberately, **none** of `ip addr` / `ip route` / `ip neigh` finds any of these — those were v1's tools. Persistence is `/usr/local/sbin/lab-faults-v2.sh` + `lab-faults-v2.service`, so a reboot won't quietly fix it.
+Deliberately, **none** of `ip addr` / `ip route` / `ip neigh` finds any of these - those were v1's tools.
+
+**Persistence (intended design, not a defect).** A reboot must not repair the lab, and PVE rewrites `/etc/network/interfaces` on every container start, so a config-file source for the qdisc / policy rule is not durable on this platform. Each box therefore carries one boot-time systemd oneshot, deliberately given a plausible name: `plant-segment-profile.service` running `/usr/local/sbin/plant-segment-profile.sh` (on CT 201 it re-applies fault 3; on CT 202 faults 1 and 2). The sysctl drop-ins are separate, realistic config. A learner finds the unit the way a real engineer would: "what brings it back at boot?" -> list enabled units that are not part of Debian. Disable it (or remove it) to make the fix hold. verify.sh treats "unit enabled and script present" as the boot re-arm path.
+
+## Hint ladder (use one rung at a time)
+
+**Fault 3 (CT 201, egress qdisc)**
+1. Method: "In both directions nothing arrives. Which box transmits nothing at all, and how do you know - with what evidence, from which side?"
+2. Evidence source: "Something that shows what is on the wire at A while you ping, and something that shows how the interface queues outbound packets."
+3. Component: "Host A, interface eth1, the traffic-control layer (below the capture point)."
+4. Reveal step: `tc qdisc show dev eth1` shows a netem qdisc with loss 100%; `tc qdisc del dev eth1 root`.
+
+**Fault 2 (CT 202, reverse-path filter + policy lookup)**
+1. Method: "B can now reach A but A cannot reach B. Do A's packets arrive at B? What do you see where they arrive, and what do you not see?"
+2. Evidence source: "The kernel's own record of packets it refused, and a per-protocol drop counter. Prefer the counter if the log is noisy (the log is rate limited and, in a container, is the shared host ring buffer)."
+3. Component: "Host B, ingress validation of the source address (reverse-path check) and the policy routing it consults."
+4. Reveal step: `dmesg -T | grep -i martian`; `nstat -az | grep -i ReversePath`; `ip rule show`, `ip route show table 100`, `nft list ruleset`; then the fix list under Fault 2.
+
+**Fault 1 (CT 202, protocol filter)**
+1. Method: "Is every kind of traffic to B failing, or only some? Prove it with two independent tests before you believe either."
+2. Evidence source: "A listing of the packet-filter rules on B, read in order."
+3. Component: "Host B, input filtering for traffic arriving on eth1."
+4. Reveal step: `nft list ruleset` shows the echo-request drop; `nft delete table inet plant_filter`.
+
+**Boot persistence (both boxes)**
+1. Method: "The reporter rebooted and it came back. What on the box runs at boot that you did not write?"
+2. Evidence source: "The list of enabled units that are not part of the distribution, and the files they run."
+3. Component: "One oneshot unit per box, in /etc/systemd/system, running a script from /usr/local/sbin."
+4. Reveal step: `systemctl disable --now plant-segment-profile.service` and remove the script, on both boxes.
+
+> Evidence note for fault 2: `nstat -az IPReversePathFilter` is the expected counter, to be confirmed on first deploy (see the repo notes); the dmesg path remains valid.
 
 ## Discovery order (each fix reveals the next)
 
@@ -53,7 +84,7 @@ dmesg -T | grep -i martian            # the smoking gun
 sysctl -a | grep -E 'rp_filter|src_valid_mark'
 ip rule show                          # pref 100 ... fwmark 0x64 lookup 100
 ip route show table 100
-nft list ruleset                      # the mark rule in table 'lab_mangle'
+nft list ruleset                      # the mark rule in table 'plant_mark'
 ```
 > `ip route get 10.10.10.10 from 10.10.10.20 iif eth1` is **not** a valid test — the explicit `iif` populates `flowi4_iif`, which the real Reverse Path Forwarding (RPF) path never does. It will show the poisoned result even when the fault is inert.
 
@@ -63,10 +94,10 @@ sysctl -w net.ipv4.conf.all.rp_filter=0
 sysctl -w net.ipv4.conf.eth1.rp_filter=0
 ip rule del pref 100
 ip route flush table 100
-nft delete table ip lab_mangle
-rm -f /etc/sysctl.d/99-zz-plant-hardening.conf     # the one that actually wins
+nft delete table ip plant_mark                       # (this is the mark rule; the table is named plant_mark)
+rm -f /etc/sysctl.d/99-zz-plant-hardening.conf
 ```
-**The non-obvious-file trap:** `/etc/sysctl.d/60-plant-net.conf` looks like the culprit and sets the knobs to `0`, but `99-zz-plant-hardening.conf` sorts later and overrides it. Fix only the obvious file and the box comes back broken after a reboot.
+**The non-obvious-file trap:** `/etc/sysctl.d/60-plant-net.conf` looks like the culprit and sets the knobs to `0`, but `99-zz-plant-hardening.conf` sorts later and overrides it, so editing only the obvious file leaves strict RPF in force. Note the honest limit: strict RPF alone breaks nothing; it is the poisoned lookup (mark rule + ip rule + table 100) that drops packets, and that comes back via the boot unit. A complete fix removes the poison, the boot unit, and the strict setting.
 
 ## Fault 1 — ICMP filtered, TCP is not
 
@@ -89,11 +120,11 @@ nft delete table inet plant_filter
 ```bash
 ping -c3 10.10.10.20    # from A
 ping -c3 10.10.10.10    # from B
-# then reboot BOTH and repeat — the persistence unit must be gone:
-systemctl disable --now lab-faults-v2.service
-rm -f /usr/local/sbin/lab-faults-v2.sh
+# then reboot BOTH and repeat - the boot unit must be gone:
+systemctl disable --now plant-segment-profile.service
+rm -f /usr/local/sbin/plant-segment-profile.sh
 ```
-On the host: `bash /root/fae/deploy.sh status` → FAULTS should read `FIXED`.
+On the host: `bash /root/fae/deploy.sh verify lab1 --expect fixed` must exit 0 (live, boot and symptom).
 
 ## Root cause, written up
 > Three independent faults on the `10.10.10.0/24` plant segment, none of them visible in addressing, routing, or neighbour state. CT 201 carried a netem qdisc discarding 100% of egress on `eth1`. CT 202 had strict reverse-path filtering enabled, combined with a firewall mark steering the peer's source address into a policy routing table that resolved it to `lo`, causing ingress packets to be dropped as martians at the routing decision. CT 202 additionally filtered ICMP echo-request on the lab interface while leaving TCP unaffected, which is why file transfers succeeded while ping did not. Management interfaces were not involved at any point.
@@ -114,6 +145,26 @@ v1 was three *configuration* faults, all visible in `ip` output. v2 is three fau
 | 3 | Both | MTU black-hole: `tun-mtu 1500`, `mssfix 0`, `mtu-disc yes`, carrier MTU 1400 on B | `ip link`, `ping -M do -s` |
 
 The tunnel stays `active (running)` throughout. That's the trap: the control plane is healthy and says nothing about the data plane.
+
+## Hint ladder (use one rung at a time)
+
+**Fault 3 (both gateways, MTU / MSS / DF)**
+1. Method: "The ticket says small things work and big things hang. Reproduce that between the gateways with a test that cannot hide behind fragmentation."
+2. Evidence source: "A ping with a chosen size and the Don't-Fragment bit set, interface MTUs on both ends, and the tunnel daemon's sizing options in its config file."
+3. Component: "The carrier interface on the client gateway and the sizing directives in both OpenVPN configs."
+4. Reveal step: `ping -M do -s 1400 10.99.99.1` fails, `-s 100` passes; fix per Fault 3 below.
+
+**Fault 1 (CT 203, forwarding)**
+1. Method: "Gateway-to-gateway works. Does that prove a host behind one gateway can reach a host behind the other? What is different about the gateway as a destination versus as a router?"
+2. Evidence source: "Test from inside the site LAN (the namespace), and read the kernel's forwarding setting and where it is configured at boot."
+3. Component: "Site-A gateway, kernel forwarding, the sysctl drop-in files."
+4. Reveal step: `sysctl net.ipv4.ip_forward` is 0; remove `/etc/sysctl.d/99-zz-lab-tuning.conf` and `sysctl -w`.
+
+**Fault 2 (CT 204, route)**
+1. Method: "After forwarding works, the request leaves Site B but nothing returns. Which gateway must know how to reach which LAN?"
+2. Evidence source: "The routing table on each gateway and the kernel's routing decision for an address in the far LAN."
+3. Component: "Site-B gateway, the route for the Site-A LAN, and the OpenVPN client config that is supposed to supply it."
+4. Reveal step: `ip route get 172.16.10.100`; add the route, and un-comment the `route` line in `/etc/openvpn/client.conf`.
 
 ## Fault 3 first — the MTU black-hole
 
@@ -198,10 +249,11 @@ ping -c3 10.99.99.1
 ip netns exec site-a ping -c3 172.16.20.100
 
 # large payload, DF set — proves the MTU fix
-ip netns exec site-a ping -c3 -M do -s 1400 172.16.20.100
+ip netns exec site-a ping -c3 -M do -s 1272 172.16.20.100    # tun0 MTU 1300 minus 28
 
 # then reboot BOTH and repeat
 ```
+On the host: `bash /root/fae/deploy.sh verify lab2 --expect fixed` must exit 0.
 
 ## Root cause, written up
 > Three faults across both gateways. The OpenVPN tunnel remained established throughout, masking a broken data plane. (1) `net.ipv4.ip_forward` was 0 on the Site-A gateway, preventing routing between the tunnel and the site LAN. (2) The Site-B gateway was missing its route to `172.16.10.0/24`, eliminating the return path. (3) The tunnel MTU was raised to 1500 while the Site-B carrier interface was reduced to 1400, with MSS clamping disabled and path-MTU discovery forcing DF — creating a black-hole in which small packets passed and full-size payloads were silently dropped, producing hung transfers with no error. Management interfaces were not involved.
@@ -227,6 +279,84 @@ No faults — this is a build exercise. Below is one correct approach, not the o
 3. **Sorting timestamps as text is wrong.** `"Jul"` < `"Jun"` lexicographically. Convert to a comparable value.
 4. **Encoding.** Control characters mean `open(..., errors="replace")` or reading bytes; a plain read can raise.
 5. **Rotation ordering.** `.gz` is *older*. Prepend it.
+
+## Hint ladder (parser method; use one rung at a time)
+
+**Reading the files**
+1. Method: "Print the first 3 lines and look at them with a hex-aware eye. What assumptions does your first parse make about whitespace?"
+2. Evidence source: "`awk` on a handful of lines, `cat -A` on the odd ones, `python3 -c` on one line."
+3. Component: "The day-of-month field, and the bytes in a few lines."
+4. Reveal: the day is space-padded (`Jul  4`), so split on runs of whitespace or use a regex; read with `errors="replace"`.
+
+**Time handling**
+1. Method: "What is the smallest thing you can bucket by that turns a pile of lines into episodes?"
+2. Evidence source: "A histogram per hour, per class."
+3. Component: "Convert (month, day, h, m, s) to a comparable number; do not sort text; the year is absent."
+4. Reveal: bucket by hour (or cluster events with gaps over 15 minutes), months compare numerically.
+
+**Rotation and correlation**
+1. Method: "Which file holds the older data, and what happens to your counts if you forget it?"
+2. Evidence source: "`zcat` the rotated file and compare the first and last timestamps with the live file."
+3. Component: "The `.gz` is older: read it first. Correlate on the hours where one class peaks."
+4. Reveal: only the link-flap windows in the live file line up with auth failures; see the answer key.
+
+## Answer key (generated from gen-syslog.sh, seed 20260704)
+
+The generator uses a portable PRNG, so these numbers are identical on every machine and every awk. `fae/tests/test-lab3-key.sh` regenerates the data with mawk and gawk and fails if anything below drifts. Class = first match of the reference regexes in the reference parser (below). Episode = events of one class with gaps up to 15 min; episodes under 3 events are stray overlaps with background text and are ignored. Expect your own counts to match the class totals exactly if you classify the same way; small differences in episode boundaries are fine.
+
+```
+LINES  syslog=11016 syslog.1.gz=4515 auth.log=2758
+MALFORMED (unparseable by the reference regex)  syslog=6 syslog.1.gz=9
+CLASS COUNTS (live syslog / rotated / total)
+  nic_flap     33 /    40 /    73
+  tcp_error    22 /    33 /    55
+  usb_drop     23 /    22 /    45
+  oom_disk     29 /    34 /    63
+EPISODES (gap > 900 s starts a new one; episodes of >= 3 events): class  start - end  events
+  nic_flap  Jun 28 00:26:58 - Jun 28 00:36:48    6
+  nic_flap  Jun 28 02:00:17 - Jun 28 02:15:36   12
+  nic_flap  Jun 28 04:07:09 - Jun 28 04:15:39    8
+  nic_flap  Jun 28 06:27:27 - Jun 28 06:41:03   14
+  nic_flap  Jul  4 00:43:02 - Jul  4 00:52:36    9
+  nic_flap  Jul  4 04:27:31 - Jul  4 04:35:02    8
+  nic_flap  Jul  4 10:34:35 - Jul  4 10:46:29    6
+  nic_flap  Jul  4 15:58:03 - Jul  4 16:08:43   10
+  (nic_flap: 0 stray event(s) in episodes smaller than 3, ignore)
+  tcp_error Jun 28 01:20:15 - Jun 28 01:28:02   12
+  tcp_error Jun 28 05:01:17 - Jun 28 05:06:21    7
+  tcp_error Jun 28 08:13:27 - Jun 28 08:23:53   14
+  tcp_error Jul  4 03:10:39 - Jul  4 03:15:44   12
+  tcp_error Jul  4 12:22:50 - Jul  4 12:28:17    7
+  tcp_error Jul  4 19:45:12 - Jul  4 19:50:01    3
+  (tcp_error: 0 stray event(s) in episodes smaller than 3, ignore)
+  usb_drop  Jun 28 02:47:02 - Jun 28 02:54:31    8
+  usb_drop  Jun 28 05:43:35 - Jun 28 05:49:47   10
+  usb_drop  Jun 28 09:08:47 - Jun 28 09:13:36    4
+  usb_drop  Jul  4 07:02:28 - Jul  4 07:05:55    8
+  usb_drop  Jul  4 14:09:22 - Jul  4 14:19:48   10
+  usb_drop  Jul  4 21:48:00 - Jul  4 21:56:05    5
+  (usb_drop: 0 stray event(s) in episodes smaller than 3, ignore)
+  oom_disk  Jun 28 01:17:56 - Jun 28 01:25:59    5
+  oom_disk  Jun 28 03:25:39 - Jun 28 03:38:58   17
+  oom_disk  Jun 28 05:00:43 - Jun 28 05:06:35    3
+  oom_disk  Jun 28 07:32:11 - Jun 28 07:34:23    6
+  oom_disk  Jun 28 08:15:12 - Jun 28 08:18:40    3
+  oom_disk  Jul  4 08:51:35 - Jul  4 09:00:50   16
+  oom_disk  Jul  4 17:46:25 - Jul  4 17:54:23   10
+  (oom_disk: 3 stray event(s) in episodes smaller than 3, ignore)
+AUTH FAILURES total=72
+CORRELATION: auth failures inside each link-flap episode (+/- 5 min)
+  Jun 28 00:26:58 - Jun 28 00:36:48  flaps=  6  auth_failures=  0
+  Jun 28 02:00:17 - Jun 28 02:15:36  flaps= 12  auth_failures=  0
+  Jun 28 04:07:09 - Jun 28 04:15:39  flaps=  8  auth_failures=  0
+  Jun 28 06:27:27 - Jun 28 06:41:03  flaps= 14  auth_failures=  0
+  Jul  4 00:43:02 - Jul  4 00:52:36  flaps=  9  auth_failures= 28
+  Jul  4 04:27:31 - Jul  4 04:35:02  flaps=  8  auth_failures= 13
+  Jul  4 10:34:35 - Jul  4 10:46:29  flaps=  6  auth_failures= 14
+  Jul  4 15:58:03 - Jul  4 16:08:43  flaps= 10  auth_failures= 17
+```
+
+The malformed counts are lines the reference regex cannot parse (garbage timestamps, truncated, empty). Your parser may legitimately salvage a few more or fewer; report your own number and the categories. The correlation is real only for the four live-file link-flap windows; the four rotated-file windows have no auth.log counterpart (auth.log covers the live span only).
 
 ## Reference approach
 
@@ -350,6 +480,32 @@ The classification is the easy half. The valuable half is **bucketing by time** 
 | 2 | CT 207 | Stale `/etc/hosts` entry for `hmi.…` → `getent` and `dig` **disagree** | `getent` vs `dig`, `nsswitch.conf` |
 | 3 | CT 206 | Wrong A record for `controller-a` + a 3600s `neg-ttl`/`local-ttl` | `dig` ANSWER + TTL |
 
+## Hint ladder (use one rung at a time)
+
+**Fault 1 (CT 206, resolver not serving the segment)**
+1. Method: "A timeout and a refusal mean different things. Which did you get, and what does that say about whether anything is listening and whether the packet arrives?"
+2. Evidence source: "What the server's sockets are actually bound to (ask the kernel, not the config), and the host firewall counters."
+3. Component: "Server CT 206: the dnsmasq binding config, and the INPUT filter for port 53 on eth1."
+4. Reveal step: `ss -ulnp` shows 127.0.0.1 only; fix per Fault 1 below (the original `interface=` line is left commented out in the same file).
+
+**Fault 2 (CT 207, client override)**
+1. Method: "Two tools give two different answers for the same name. Which path does each take, and which one does your application use?"
+2. Evidence source: "The resolver-order configuration and the static host table on the client."
+3. Component: "Client CT 207: name-service switch order and the static hosts file."
+4. Reveal step: `getent hosts` vs `dig +short`; delete the `hmi.` line from `/etc/hosts`.
+
+**Fault 3 (CT 206, wrong record and cache)**
+1. Method: "Check the answer AND how long it is allowed to live. If you fixed it and it still looks wrong, what did your fix not reach?"
+2. Evidence source: "The ANSWER section with its TTL, and every file in the resolver's config directory in sort order."
+3. Component: "Server CT 206: the record file and the later file that sets cache lifetimes; also how the daemon re-reads config."
+4. Reveal step: fix the record, remove the TTL file, `systemctl restart dnsmasq` (a reload does not re-read its own config).
+
+**Boot persistence (both boxes)**
+1. Method: "PVE rewrites the hosts file at every container start, and the reporter rebooted. What puts things back?"
+2. Evidence source: "Enabled units that are not part of the distribution, and the script each one runs."
+3. Component: "One oneshot per box, running a script from /usr/local/sbin."
+4. Reveal step: `systemctl disable --now plant-name-profile.service` and remove the script, on both boxes.
+
 ## The core skill: what the *failure mode* tells you
 
 Before touching anything, learn to read the four outcomes — they point at completely different layers:
@@ -376,8 +532,9 @@ grep -rn 'listen-address\|interface=' /etc/dnsmasq.d/
 
 **Fix (CT 206)** — both artifacts must go:
 ```bash
-sed -i '/^listen-address=127.0.0.1/d' /etc/dnsmasq.d/10-lab-plant.conf
-# restore interface scoping + the DHCP range (see the baseline in setup.sh)
+sed -i '/^listen-address=127.0.0.1/d; s/^#interface=eth1/interface=eth1/' /etc/dnsmasq.d/10-lab-plant.conf
+# The faulted file keeps the DHCP stanza intact and leaves the original scoping
+# line commented out (#interface=eth1), so the whole fix is deducible in-lab.
 iptables -D INPUT -i eth1 -p udp --dport 53 -j DROP
 iptables -D INPUT -i eth1 -p tcp --dport 53 -j DROP
 dnsmasq --test && systemctl restart dnsmasq
@@ -403,7 +560,7 @@ grep plant /etc/hosts
 sed -i '/plant.northstar.example/d' /etc/hosts
 getent hosts hmi.plant.northstar.example    # now agrees with dig
 ```
-> PVE regenerates `/etc/hosts` on **every container start**, so the lab re-plants this at boot — the persistence unit must be disabled too, or a reboot brings it back.
+> PVE regenerates `/etc/hosts` on **every container start**, so the lab re-plants this at boot from `plant-name-profile.service` (script `/usr/local/sbin/plant-name-profile.sh`; the planted line is tagged `vendor-commissioning`). That is intended design: a durable config source for `/etc/hosts` does not exist on this platform. Disable the unit and remove the script, on both boxes, or a reboot brings the faults back.
 
 ## Fault 3 — wrong record, and a cache that hides your fix
 
@@ -431,9 +588,10 @@ dig controller-a.plant.northstar.example      # correct answer, sane TTL
 dig @10.40.40.10 controller-a.plant.northstar.example +short   # 10.40.40.10
 getent hosts hmi.plant.northstar.example                        # agrees with dig
 ping -c2 controller-a.plant.northstar.example
-# DHCP still healthy — client should hold a .100-.150 lease
+# DHCP still healthy - client should hold a .100-.150 lease
 ip -4 addr show eth1
 # then reboot BOTH and repeat
+# on the host: bash /root/fae/deploy.sh verify lab4 --expect fixed   (exit 0)
 ```
 
 ## Root cause, written up
@@ -540,7 +698,7 @@ ping -c3 10.10.10.20    # from A
 ping -c3 10.10.10.10    # from B
 # then reboot both and repeat
 ```
-On the host: `bash /root/fae/deploy.sh status` → FAULTS should read `FIXED`.
+(v1 is retired and is not covered by `verify.sh`; re-test by hand.)
 
 ## Root cause, written up
 > Three independent faults on the `10.10.10.0/24` process segment. CT 202's `eth1` carried a `/28` prefix, placing CT 201 outside its connected subnet and preventing on-link replies. CT 202 additionally held static routes for the segment via a nonexistent next-hop `10.10.10.254`, black-holing traffic that did route. CT 201 held a `PERMANENT` ARP entry mapping `10.10.10.20` to an invalid MAC, so frames were addressed to a nonexistent station even once L3 was correct. Management interfaces were not involved at any point.

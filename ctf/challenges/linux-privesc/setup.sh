@@ -3,6 +3,12 @@
 # Linux Privilege Escalation CTF Challenge - Setup Script
 # Target: Debian 12 LXC container on Proxmox
 # Run as root: bash setup.sh
+#
+# Flag isolation: each exercise yields ONLY its own flag. Flags 1-3 belong to
+# three distinct unprivileged service accounts (the account that exercise's
+# misconfiguration runs as); only flag 4 (the writable-account-database
+# exercise, the one that reaches root) is a root-only flag. There is no
+# answer file on the box. See DESIGN-NOTE.md.
 # =============================================================================
 
 set -euo pipefail
@@ -94,38 +100,55 @@ systemctl restart ssh 2>/dev/null || service ssh restart 2>/dev/null || true
 log "SSH configured."
 
 # =============================================================================
-# 4. Place flags
+# 3b. Per-exercise service identities
+# =============================================================================
+# Each Easy/Medium exercise's flag belongs to its OWN unprivileged account, and
+# exactly that exercise's misconfiguration runs as that account:
+#   statsvc : owner of the SUID status tool        -> flag 1
+#   bkpsvc  : runs the cron backup job             -> flag 2
+#   appsvc  : target of the sudo-allowed editor    -> flag 3
+# None is root, none has a login (nologin shell, locked), sudo rights or
+# membership in ctfplayer's group, so solving one exercise cannot read another's
+# flag. Only the last exercise reaches root; flag 4 is the only root-only flag.
+for svc in statsvc bkpsvc appsvc; do
+    if ! id "$svc" &>/dev/null; then
+        useradd --system --user-group --no-create-home \
+            --home-dir "/var/lib/$svc" --shell /usr/sbin/nologin "$svc"
+    fi
+    install -d -o "$svc" -g "$svc" -m 0755 "/var/lib/$svc"
+done
+
+# =============================================================================
+# 4. Place flags (one owner per flag, mode 0400, no answer file)
 # =============================================================================
 log "Placing flags..."
 mkdir -p /root
 
-cat > /root/flag1.txt <<'EOF'
+place_flag() {   # place_flag <owner> <path>   (flag value on stdin)
+    local owner="$1" path="$2"
+    cat > "$path"
+    chown "$owner:$owner" "$path"
+    chmod 0400 "$path"
+}
+
+# Earlier deployments kept flags 1-3 and an all-flags answer file in /root.
+rm -f /root/flag1.txt /root/flag2.txt /root/flag3.txt /root/flags.txt
+
+place_flag statsvc /var/lib/statsvc/flag1.txt <<'EOF'
 FLAG{su1d_b1n4ry_3xpl01t_ez}
 EOF
 
-cat > /root/flag2.txt <<'EOF'
+place_flag bkpsvc /var/lib/bkpsvc/flag2.txt <<'EOF'
 FLAG{cr0n_j0b_wr1t4bl3_scr1pt}
 EOF
 
-cat > /root/flag3.txt <<'EOF'
+place_flag appsvc /var/lib/appsvc/flag3.txt <<'EOF'
 FLAG{sud0_m1sc0nf1g_v1m_sh3ll}
 EOF
 
-cat > /root/flag4.txt <<'EOF'
+place_flag root /root/flag4.txt <<'EOF'
 FLAG{p4sswd_wr1t4bl3_r00t_4cc3ss}
 EOF
-
-chmod 600 /root/flag1.txt /root/flag2.txt /root/flag3.txt /root/flag4.txt
-
-# Verification file
-cat > /root/flags.txt <<'EOF'
-=== CTF Flag Verification ===
-Flag 1 (SUID Binary):          FLAG{su1d_b1n4ry_3xpl01t_ez}
-Flag 2 (Cron Job):             FLAG{cr0n_j0b_wr1t4bl3_scr1pt}
-Flag 3 (Sudo Misconfiguration): FLAG{sud0_m1sc0nf1g_v1m_sh3ll}
-Flag 4 (Writable /etc/passwd): FLAG{p4sswd_wr1t4bl3_r00t_4cc3ss}
-EOF
-chmod 600 /root/flags.txt
 
 log "Flags placed."
 
@@ -142,6 +165,10 @@ cat > "$SUID_SRC" <<'CSRC'
 #include <unistd.h>
 
 int main(void) {
+    /* Keep real == effective uid so the shell spawned by system() does not
+       drop the setuid identity (dash/bash both do when uid != euid). */
+    uid_t e = geteuid();
+    if (setreuid(e, e) != 0) return 1;
     printf("=== System Status Check ===\n");
     printf("Checking system log...\n\n");
     // Vulnerable: uses relative path — susceptible to PATH hijack
@@ -154,17 +181,17 @@ CSRC
 gcc -o /usr/local/bin/statuscheck "$SUID_SRC" -Wall
 rm -f "$SUID_SRC"
 
-# Set SUID root.
+# Set SUID, owned by the unprivileged statsvc account (NOT root).
 # ORDER MATTERS: chown CLEARS the setuid/setgid bits (POSIX). Doing chown after
 # chmod left this binary as -rwxr-xr-x and made the flag unobtainable, while the
 # script still reported success. Ownership first, permissions last.
-chown root:root /usr/local/bin/statuscheck
+chown statsvc:statsvc /usr/local/bin/statuscheck
 chmod 4755 /usr/local/bin/statuscheck
 
 # Verify the bit actually survived (lxc-gotchas.md #8/#10) — a configuration
 # check would pass here regardless; this is the functional one.
 if [[ "$(stat -c '%A' /usr/local/bin/statuscheck)" == -rws* ]]; then
-    echo "[OK] statuscheck is SUID root"
+    echo "[OK] statuscheck is SUID statsvc"
 else
     echo "[FAIL] statuscheck is NOT SUID — privesc flag will be unobtainable"
     # || true: this stat is the last command of the else branch and therefore
@@ -205,34 +232,28 @@ BACKUP
 chown root:root /opt/scripts/backup.sh
 chmod 0777 /opt/scripts/backup.sh
 
-# Install the cron job in root's crontab.
+# The job runs as bkpsvc (NOT root), from /etc/crontab only. A root crontab
+# entry left by an earlier deployment MUST be removed: otherwise the writable
+# script would still run as root and this exercise would grant a root shell.
 #
-# This MUST NOT be the old one-liner:
-#   (crontab -l 2>/dev/null | grep -v '...'; echo "$CRON_LINE") | crontab -
-# On a fresh container root has no crontab, so `crontab -l` exits 1 and `grep -v`
-# exits 1 on empty input. Under `set -euo pipefail` that killed the SUBSHELL
-# before `echo` ever ran, and pipefail propagated it out — so the whole setup
-# script aborted here and flags 2, 3 and 4 were never configured at all, while
-# `crontab -` was simultaneously fed empty input. Build the file explicitly.
-CRON_LINE="*/2 * * * * /bin/bash /opt/scripts/backup.sh"
+# Build the root crontab file explicitly (a `crontab -l | grep -v | crontab -`
+# pipeline dies under `set -euo pipefail` when root has no crontab).
 TMP_CRON=$(mktemp)
 { crontab -l 2>/dev/null || true; } | grep -Fv '/opt/scripts/backup.sh' > "$TMP_CRON" || true
-echo "$CRON_LINE" >> "$TMP_CRON"
-# Guarded, not bare: a failing `crontab` install must not abort the script and
-# silently drop flags 3/4 + the verify block. Let the failure surface as a
-# [FAIL] in the tally (which now controls the exit code) instead.
-if ! crontab "$TMP_CRON"; then
-    warn "Failed to install root crontab — flag 2 may be unobtainable."
+if [[ -s "$TMP_CRON" ]]; then
+    crontab "$TMP_CRON" || warn "Could not rewrite root crontab - stale backup.sh entry may remain."
+else
+    crontab -r 2>/dev/null || true
 fi
 rm -f "$TMP_CRON"
 
-# Also add to /etc/crontab for discoverability. NOTE: this means backup.sh runs
-# from BOTH root's crontab and /etc/crontab — twice every 2 minutes. That is
-# intentional (two places for the player to find it); a player's injected
-# payload will therefore also fire twice, which is expected, not a broken exploit.
-if ! grep -q '/opt/scripts/backup.sh' /etc/crontab 2>/dev/null; then
-    echo "*/2 * * * * root /bin/bash /opt/scripts/backup.sh" >> /etc/crontab
-fi
+# Replace-not-append: delete any previous entry, then add exactly one.
+sed -i '\#/opt/scripts/backup.sh#d' /etc/crontab
+echo "*/2 * * * * bkpsvc /bin/bash /opt/scripts/backup.sh" >> /etc/crontab
+chown root:root /etc/crontab
+chmod 0644 /etc/crontab
+# Output of earlier root-run jobs would block bkpsvc from writing it.
+rm -f /tmp/backup.tar.gz
 
 # Start cron
 systemctl enable cron 2>/dev/null || true
@@ -257,13 +278,16 @@ cat > /var/log/app.log <<'EOF'
 2026-03-30 10:18:04 [INFO] Database connection established
 2026-03-30 10:30:00 [INFO] Scheduled cleanup task completed
 EOF
+chown appsvc:appsvc /var/log/app.log
 chmod 644 /var/log/app.log
 
-# Create sudoers entry — ctfplayer can run vim on this file as root, no password
+# Create sudoers entry - ctfplayer may run vim on this file as the unprivileged
+# appsvc account (NOT root), no password. The file is rewritten every run.
 cat > /etc/sudoers.d/ctfplayer <<'SUDOERS'
-# CTF: Allow ctfplayer to edit application log with vim
-ctfplayer ALL=(root) NOPASSWD: /usr/bin/vim /var/log/app.log
+# CTF: Allow ctfplayer to edit the application log with vim, as the app account
+ctfplayer ALL=(appsvc) NOPASSWD: /usr/bin/vim /var/log/app.log
 SUDOERS
+chown root:root /etc/sudoers.d/ctfplayer
 chmod 440 /etc/sudoers.d/ctfplayer
 
 # Validate sudoers syntax
@@ -279,12 +303,12 @@ log "Flag 3 configured."
 log "Setting up Flag 4: Writable /etc/passwd..."
 
 # Add ctfplayer to its own group (should already exist)
-usermod -aG ctfplayer ctfplayer 2>/dev/null || true
 
 # Guarantee the group exists before chown depends on it. On the supported
 # "user already exists" path (see the useradd block) the group is not
 # guaranteed, and a bare `chown root:ctfplayer` would abort the whole script.
 getent group ctfplayer >/dev/null || groupadd ctfplayer
+usermod -aG ctfplayer ctfplayer 2>/dev/null || true
 
 # Make /etc/passwd group-writable by ctfplayer's group
 chown root:ctfplayer /etc/passwd
@@ -383,7 +407,6 @@ useradd -m ctfplayer
 passwd ctfplayer
 chmod 777 /opt/scripts/backup.sh
 visudo
-cat /root/flags.txt
 EOF
 chmod 600 /root/.bash_history
 
@@ -408,13 +431,10 @@ cat > /home/ctfplayer/README.txt <<'README'
   You've gained initial access to this system as a low-privilege user.
 
   YOUR MISSION:
-    Escalate your privileges to root and find all 4 flags located in /root/.
-
-  FLAGS:
-    - /root/flag1.txt
-    - /root/flag2.txt
-    - /root/flag3.txt
-    - /root/flag4.txt
+    Find and capture all 4 flags (flag1.txt .. flag4.txt).
+    There are four separate misconfigurations, one per flag. Each flag is
+    readable by exactly one account, so work out which account a given
+    misconfiguration lets you become, and what that account can read.
 
   DIFFICULTY:
     Flag 1: Easy
@@ -469,7 +489,6 @@ useradd -m ctfplayer
 passwd ctfplayer
 chmod 777 /opt/scripts/backup.sh
 visudo
-cat /root/flags.txt
 EOF
 chmod 600 /root/.bash_history
 
@@ -501,11 +520,68 @@ verify() {
     fi
 }
 
+# --- Flag-isolation helpers (see DESIGN-NOTE.md) ---
+declare -A FLAG_OWNER=( [1]=statsvc [2]=bkpsvc [3]=appsvc [4]=root )
+declare -A FLAG_PATH=(
+    [1]=/var/lib/statsvc/flag1.txt
+    [2]=/var/lib/bkpsvc/flag2.txt
+    [3]=/var/lib/appsvc/flag3.txt
+    [4]=/root/flag4.txt
+)
+SVC_USERS=(statsvc bkpsvc appsvc)
+
+flag_attrs_ok() {   # owner:group = FLAG_OWNER, mode exactly 400
+    [[ "$(stat -c '%U:%G:%a' "${FLAG_PATH[$1]}")" == "${FLAG_OWNER[$1]}:${FLAG_OWNER[$1]}:400" ]]
+}
+user_reads_only_own() {   # <user>: readable flags == exactly the flags it owns
+    local u="$1" n got want
+    for n in 1 2 3 4; do
+        if runuser -u "$u" -- test -r "${FLAG_PATH[$n]}"; then got=1; else got=0; fi
+        if [[ "${FLAG_OWNER[$n]}" == "$u" ]]; then want=1; else want=0; fi
+        [[ "$got" == "$want" ]] || return 1
+    done
+}
+only_four_flag_files() {
+    local c
+    c=$(find / -xdev \( -name 'flag[0-9].txt' -o -name 'flags.txt' \) 2>/dev/null | wc -l)
+    [[ "$c" -eq 4 ]] && [[ ! -e /root/flags.txt ]]
+}
+only_decoy_root_suid_in_local() {   # no extra root-owned SUID tool next to the decoys
+    local f
+    while IFS= read -r f; do
+        case "$f" in /usr/local/bin/sysinfo|/usr/local/bin/healthcheck) ;; *) return 1 ;; esac
+    done < <(find /usr/local /opt /home -xdev -user root -perm -4000 -type f 2>/dev/null)
+}
+sudo_grants_only_appsvc() {
+    local out
+    out=$(sudo -n -l -U ctfplayer 2>/dev/null) || return 1
+    grep -q '(appsvc)' <<<"$out" && ! grep -Eq '\((root|ALL)' <<<"$out"
+}
+svc_accounts_unprivileged() {
+    local u shell groups
+    for u in "${SVC_USERS[@]}"; do
+        [[ "$(id -u "$u")" -ne 0 ]] || return 1
+        shell=$(getent passwd "$u" | cut -d: -f7)
+        [[ "$shell" == /usr/sbin/nologin ]] || return 1
+        groups=" $(id -nG "$u") "
+        [[ "$groups" != *" ctfplayer "* && "$groups" != *" sudo "* && "$groups" != *" root "* ]] || return 1
+    done
+}
+cron_runs_as_bkpsvc_only() {
+    [[ "$(grep -c '/opt/scripts/backup.sh' /etc/crontab)" -eq 1 ]] || return 1
+    grep -Eq '^\*/2 \* \* \* \* bkpsvc /bin/bash /opt/scripts/backup\.sh$' /etc/crontab || return 1
+    ! crontab -l 2>/dev/null | grep -q 'backup\.sh' || return 1
+    ! grep -rqs 'opt/scripts/backup\.sh' /etc/cron.d /etc/cron.hourly /etc/cron.daily /var/spool/cron/crontabs
+}
+passwd_writable_by_player_only() {
+    runuser -u ctfplayer -- test -w /etc/passwd || return 1
+    local u
+    for u in "${SVC_USERS[@]}"; do
+        ! runuser -u "$u" -- test -w /etc/passwd || return 1
+    done
+}
+
 verify "ctfplayer user exists"          "id ctfplayer"
-verify "Flag 1 exists"                  "test -f /root/flag1.txt"
-verify "Flag 2 exists"                  "test -f /root/flag2.txt"
-verify "Flag 3 exists"                  "test -f /root/flag3.txt"
-verify "Flag 4 exists"                  "test -f /root/flag4.txt"
 verify "statuscheck is SUID"            "test -u /usr/local/bin/statuscheck"
 verify "backup.sh is world-writable"    "test -w /opt/scripts/backup.sh && stat -c '%a' /opt/scripts/backup.sh | grep -qx '777'"
 verify "sudoers entry exists"           "visudo -c -f /etc/sudoers.d/ctfplayer"
@@ -514,10 +590,24 @@ verify "/etc/passwd is group-writable"  "stat -c '%a' /etc/passwd | grep -qxE '6
 verify "cron is running"                "pgrep -x cron"
 verify "SSH is running"                 "pgrep -x sshd"
 verify "sshd config valid"              "sshd -t"
-verify "Cron job installed"             "crontab -l 2>/dev/null | grep -q backup.sh"
 verify "Decoy SUID sysinfo"            "test -u /usr/local/bin/sysinfo"
 verify "Decoy SUID healthcheck"        "test -u /usr/local/bin/healthcheck"
 verify "Player README exists"           "test -f /home/ctfplayer/README.txt"
+verify "Flag 1 owned by statsvc, mode 400"        "flag_attrs_ok 1"
+verify "Flag 2 owned by bkpsvc, mode 400"         "flag_attrs_ok 2"
+verify "Flag 3 owned by appsvc, mode 400"         "flag_attrs_ok 3"
+verify "Flag 4 owned by root, mode 400"           "flag_attrs_ok 4"
+verify "ctfplayer reads none of the flags"        "user_reads_only_own ctfplayer"
+verify "statsvc reads only flag 1"                "user_reads_only_own statsvc"
+verify "bkpsvc reads only flag 2"                 "user_reads_only_own bkpsvc"
+verify "appsvc reads only flag 3"                 "user_reads_only_own appsvc"
+verify "exactly 4 flag files, no answer file"     "only_four_flag_files"
+verify "statuscheck is SUID owned by statsvc"     "[[ \"\$(stat -c '%U:%a' /usr/local/bin/statuscheck)\" == statsvc:4755 ]]"
+verify "no other root-owned SUID tool in local"   "only_decoy_root_suid_in_local"
+verify "cron job runs as bkpsvc, not root"        "cron_runs_as_bkpsvc_only"
+verify "sudo grants only (appsvc), never root"    "sudo_grants_only_appsvc"
+verify "service accounts unprivileged/nologin"    "svc_accounts_unprivileged"
+verify "only ctfplayer can write /etc/passwd"     "passwd_writable_by_player_only"
 
 echo ""
 log "Results: ${PASS} passed, ${FAIL} failed"

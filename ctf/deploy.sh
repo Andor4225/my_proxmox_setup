@@ -28,6 +28,11 @@
 
 set -euo pipefail
 
+# Never run under xtrace: it would print the password into logs/transcripts.
+case "$-" in
+    *x*) echo "REFUSING to run with xtrace (set -x) enabled: it would leak the root password." >&2; exit 1 ;;
+esac
+
 # ── Configuration ──
 TEMPLATE="local:vztmpl/debian-12-standard_12.12-1_amd64.tar.zst"
 STORAGE="local-lvm"
@@ -43,7 +48,16 @@ MEMORY=1024        # MB per container
 SWAP=512
 DISK=8             # GB per container
 CORES=2
-PASSWORD="ctfadmin123"  # Root password for containers
+# Root password lives ONLY in this root-only file on pve (never in the repo,
+# never on a command line). Generated on first use; see ensure_pw_file().
+PW_FILE="${CTF_PW_FILE:-/root/ctf/.root-password}"
+# Pin the basename so an env override can never aim rotate/generate at some
+# other root-owned 0600 file (ssh key, PVE authkey...).
+case "$PW_FILE" in
+    */.root-password) ;;
+    *) echo "REFUSING: CTF_PW_FILE must end in /.root-password" >&2; exit 1 ;;
+esac
+PW_LOCK="${PW_FILE}.lock"
 
 # These containers are DELIBERATELY VULNERABLE and are reachable from the Kali
 # VLAN. They run UNPRIVILEGED with no nesting: solving a privesc challenge is
@@ -56,8 +70,8 @@ FEATURES=""
 
 # CTIDs this script must NEVER touch, whatever it is asked to do:
 #   100=ubuntu-target  201-207=FAE practice labs  300=web-server (dfwagentops.com)
-#   900/901=OpenClaw VM templates
-PROTECTED_IDS=(100 201 202 203 204 205 206 207 300 900 901)
+#   240=client-nikkisbarberlounge  241=ollama-shared  900/901=OpenClaw VM templates
+PROTECTED_IDS=(100 201 202 203 204 205 206 207 240 241 300 900 901)
 
 # Container definitions: CTID|NAME|IP|SETUP_SCRIPT
 declare -A CONTAINERS=(
@@ -157,6 +171,156 @@ confirm() {
     [[ $REPLY =~ ^[Yy]$ ]]
 }
 
+# ── Root password handling ──
+# The shared container root password is kept in a root-only file on pve
+# ($PW_FILE, mode 0600). It is generated there on first use, never echoed,
+# never put on a command line (visible in ps) and never stored in the repo.
+
+gen_password() {
+    local pw
+    # head closes the pipe early; tr then dies of SIGPIPE, which pipefail
+    # would turn into a failure, hence the || true and the length check.
+    pw=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32 || true)
+    if [ "${#pw}" -ne 32 ]; then
+        err "Could not generate a random password."
+        return 1
+    fi
+    printf '%s' "$pw"
+}
+
+# Exact-string checks (not integer range tests) so a weird stat result fails closed.
+check_pw_file() {
+    local f="$1" mode owner me
+    if [ -L "$f" ] || [ ! -f "$f" ]; then
+        err "Password file $f is missing or not a regular file."
+        return 1
+    fi
+    mode=$(stat -c '%a' "$f" 2>/dev/null || true)
+    owner=$(stat -c '%u' "$f" 2>/dev/null || true)
+    me=$(id -u)
+    if [ "$mode" != "600" ]; then
+        err "REFUSING: $f must be mode 0600 (found '${mode:-?}'). Fix with: chmod 600 $f"
+        return 1
+    fi
+    if [ "$owner" != "$me" ]; then
+        err "REFUSING: $f must be owned by the user running this script (uid $me)."
+        return 1
+    fi
+    if [ ! -s "$f" ]; then
+        err "Password file $f is empty."
+        return 1
+    fi
+    return 0
+}
+
+# Write a fresh random password into $1 (via temp file + rename), mode 0600.
+write_new_pw_file() {
+    local f="$1" tmp pw
+    tmp="${f}.new.$$"
+    pw=$(gen_password) || return 1
+    ( umask 077; printf '%s\n' "$pw" > "$tmp" ) || { rm -f "$tmp"; return 1; }
+    if ! { chmod 600 "$tmp" && mv -f "$tmp" "$f"; }; then
+        rm -f "$tmp"
+        return 1
+    fi
+    pw=""
+}
+
+ensure_pw_file() {
+    local dir
+    dir=$(dirname "$PW_FILE")
+    if [ -L "$PW_FILE" ]; then
+        err "REFUSING: $PW_FILE is a symlink."
+        return 1
+    fi
+    if [ ! -e "$PW_FILE" ]; then
+        mkdir -p "$dir" || return 1
+        warn "No password file at $PW_FILE - generating a new random one (not shown)."
+        write_new_pw_file "$PW_FILE" || return 1
+    fi
+    check_pw_file "$PW_FILE"
+}
+
+# Set the root password inside a running CT. Only a SHA-512 hash, on stdin.
+apply_root_password() {
+    local ctid="$1" pw=""
+    ensure_pw_file || return 1
+    IFS= read -r pw < "$PW_FILE" || true
+    if ! [[ "$pw" =~ ^[A-Za-z0-9]{20,}$ ]]; then
+        err "Password file content is not a 20+ char alphanumeric string."
+        return 1
+    fi
+    # Hash on the host and send only the hash (chpasswd -e), so a tampered
+    # chpasswd inside a player-owned CT never sees the cleartext. The cleartext
+    # reaches openssl via stdin (here-string), never argv.
+    local hash
+    hash=$(openssl passwd -6 -stdin <<< "$pw") || { pw=""; err "openssl hashing failed."; return 1; }
+    pw=""
+    # shellcheck disable=SC2016
+    [[ "$hash" == '$6$'* ]] || { err "Unexpected hash format."; return 1; }
+    if printf 'root:%s\n' "$hash" | pct exec "$ctid" -- chpasswd -e; then
+        return 0
+    fi
+    return 1
+}
+
+rotate_password() {
+    local prev="${PW_FILE}.prev" ctid st ok=0 bad=0 skipped=0
+    # Rotation never creates a password: a missing file means something is wrong
+    # (CTs may hold a password we no longer have), so fail closed.
+    check_pw_file "$PW_FILE" || return 1
+    # Validate every CTID BEFORE writing anything (assert_safe_ctid exits).
+    for ctid in "${CTF_ALLOWED_IDS[@]}"; do assert_safe_ctid "$ctid"; done
+    # Keep history: an earlier .prev may be the only copy of the password that a
+    # skipped/failed CT still has.
+    if [ -e "$prev" ]; then
+        mv -f "$prev" "${prev}.$(date +%Y%m%d%H%M%S).$$" || return 1
+    fi
+    ( umask 077; cp -f "$PW_FILE" "${prev}.tmp.$$" ) || { rm -f "${prev}.tmp.$$"; return 1; }
+    if ! { chmod 600 "${prev}.tmp.$$" && mv -f "${prev}.tmp.$$" "$prev"; }; then
+        rm -f "${prev}.tmp.$$"
+        return 1
+    fi
+    check_pw_file "$prev" || return 1
+    write_new_pw_file "$PW_FILE" || return 1
+    check_pw_file "$PW_FILE" || return 1
+    log "New password written to $PW_FILE (previous kept in $prev, mode 0600)."
+    trap '' HUP
+    for ctid in "${CTF_ALLOWED_IDS[@]}"; do
+        st=$(pct status "$ctid" 2>/dev/null | awk '{print $2}' || true)
+        if [ -z "$st" ]; then
+            err "CT $ctid: status unknown or CT missing - NOT updated."
+            bad=$((bad + 1))
+            continue
+        fi
+        if [ "$st" != "running" ]; then
+            warn "CT $ctid: $st, skipped (still has the OLD password; see $prev*)."
+            skipped=$((skipped + 1))
+            continue
+        fi
+        if apply_root_password "$ctid"; then
+            log "CT $ctid: ok"
+            ok=$((ok + 1))
+        else
+            err "CT $ctid: FAILED to set the new password (still on the old one)."
+            bad=$((bad + 1))
+        fi
+    done
+    info "rotate-password: ok=$ok failed=$bad skipped=$skipped"
+    [ "$bad" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$ok" -gt 0 ]
+}
+
+take_lock() {
+    mkdir -p "$(dirname "$PW_LOCK")"
+    exec 9>>"$PW_LOCK"
+    if ! flock -n 9; then
+        err "Another deploy/reset/rotate-password run holds $PW_LOCK."
+        exit 1
+    fi
+    # Keep fd 9 (the lock) out of every pct child / container process.
+    pct() { command pct "$@" 9>&-; }
+}
+
 # ── Functions ──
 #
 # create_container returns: 0 = deployed, 1 = failed, 3 = skipped by operator.
@@ -204,7 +368,6 @@ create_container() {
         --cores "$CORES"
         --net0 "name=eth0,bridge=${BRIDGE},ip=${ip}/${CIDR},gw=${GATEWAY}"
         --nameserver "$NAMESERVER"
-        --password "$PASSWORD"
         --unprivileged "$UNPRIVILEGED"
         --start 0
     )
@@ -232,6 +395,12 @@ create_container() {
         fi
     done
 
+    info "Setting root password (via stdin, not argv)..."
+    if ! apply_root_password "$ctid"; then
+        err "Could not set the root password in $ctid ($name)."
+        return 1
+    fi
+
     # Gate on DNS + reachability, which is what actually matters before apt.
     # `ping` would also test an ICMP path the template may not even have a
     # binary for, and would burn the full timeout misleadingly if absent.
@@ -247,8 +416,12 @@ create_container() {
     done
 
     log "Copying setup script to container $ctid..."
-    pct push "$ctid" "$script_path" /root/setup.sh --perms 755
+    if ! pct push "$ctid" "$script_path" /root/setup.sh --perms 700; then
+        err "pct push failed for $ctid ($name)."
+        return 1
+    fi
 
+    local setup_failed=0
     log "Running setup script in container $ctid (this may take a few minutes)..."
     # `if !` puts this in a condition context, so a non-zero setup.sh does not
     # abort the whole batch via set -e/pipefail. One bad challenge must not
@@ -257,6 +430,13 @@ create_container() {
             echo "    [$name] $line"
         done; then
         warn "setup.sh in $name exited non-zero — container left in place, continuing."
+        setup_failed=1
+    fi
+
+    # setup.sh holds this CT's challenge answers; never leave it in the CT.
+    if ! pct exec "$ctid" -- rm -f /root/setup.sh; then
+        warn "Could not remove /root/setup.sh from $ctid - remove it by hand."
+        setup_failed=1
     fi
 
     # Functional check: confirm the container actually came up on the static IP
@@ -267,12 +447,15 @@ create_container() {
     actual_ip=$(pct exec "$ctid" -- hostname -I 2>/dev/null | awk '{print $1}' || true)
     if [ -z "$actual_ip" ]; then
         warn "Container $name is running but no IP could be determined."
+        setup_failed=1
     elif [ "$actual_ip" != "$ip" ]; then
         warn "Container $name expected ${ip} but came up on ${actual_ip}."
+        setup_failed=1
     else
         log "Container $name is ready at ${GREEN}${actual_ip}${NC}"
     fi
 
+    [ "$setup_failed" -eq 0 ] || return 1
     return 0
 }
 
@@ -287,7 +470,7 @@ destroy_container() {
         pct stop "$ctid" 2>/dev/null || true
         sleep 2
         log "Destroying container $ctid ($name)..."
-        pct destroy "$ctid" --purge
+        pct destroy "$ctid" --purge || { err "pct destroy failed for $ctid."; return 1; }
         log "Container $ctid ($name) destroyed."
     else
         info "Container $ctid ($name) does not exist."
@@ -363,6 +546,10 @@ usage() {
     echo "  status"
     echo "      Show status of all CTF containers"
     echo
+    echo "  rotate-password"
+    echo "      New random root password into $PW_FILE (old kept as .prev, 0600),"
+    echo "      applied to every RUNNING CTF container. Value is never printed."
+    echo
     echo "Containers:"
     echo "  CTID 211 / 192.168.10.211 - Web Exploitation (SQLi, XSS, SSRF)"
     echo "  CTID 212 / 192.168.10.212 - Linux Privesc (SUID, cron, sudo, passwd)"
@@ -411,6 +598,8 @@ case "$COMMAND" in
             usage
             exit 1
         fi
+        take_lock
+        ensure_pw_file || exit 1
         log "CTF Lab Deployer starting..."
         if [ "$TARGET" = "all" ]; then
             for key in "${ORDER[@]}"; do
@@ -434,9 +623,10 @@ case "$COMMAND" in
     destroy)
         require_target destroy "$RAW_TARGET"
         TARGET="$RAW_TARGET"
+        take_lock
         if [ "$TARGET" = "all" ]; then
             warn "This will destroy ALL CTF containers (${CTF_ALLOWED_IDS[*]})!"
-            if confirm "Are you sure?"; then
+            if confirm "Are you sure?" || { warn "Aborted."; failed=1; false; }; then
                 for key in "${ORDER[@]}"; do
                     destroy_target "$key" || failed=$((failed + 1))
                 done
@@ -446,6 +636,7 @@ case "$COMMAND" in
                 destroy_target "$TARGET" || failed=1
             else
                 warn "Aborted."
+                failed=1
             fi
         fi
         show_status
@@ -453,9 +644,12 @@ case "$COMMAND" in
     reset)
         require_target reset "$RAW_TARGET"
         TARGET="$RAW_TARGET"
+        # Validate the password file BEFORE destroying anything.
+        take_lock
+        ensure_pw_file || exit 1
         if [ "$TARGET" = "all" ]; then
             warn "This will destroy and redeploy ALL CTF containers (${CTF_ALLOWED_IDS[*]})!"
-            if confirm "Are you sure?"; then
+            if confirm "Are you sure?" || { warn "Aborted."; failed=1; false; }; then
                 for key in "${ORDER[@]}"; do
                     destroy_target "$key" || failed=$((failed + 1))
                     rc=0
@@ -472,12 +666,21 @@ case "$COMMAND" in
                 [ "$rc" -eq 0 ] || failed=1
             else
                 warn "Aborted."
+                failed=1
             fi
         fi
         show_status
         ;;
     status)
         show_status
+        ;;
+    rotate-password)
+        if [ -n "$RAW_TARGET" ]; then
+            err "rotate-password takes no target."
+            exit 1
+        fi
+        take_lock
+        rotate_password || failed=1
         ;;
     *)
         err "Unknown command: $COMMAND"

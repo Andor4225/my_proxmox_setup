@@ -233,8 +233,9 @@ echo "[*] Clearing any previously injected lab faults ..."
 #       setup.sh doubles as the reset tool, so it must know how to undo whichever
 #       fault generation was last armed — not just v1's. Everything here is
 #       idempotent and scoped to eth1 / the lab subnet; nothing touches eth0.
-systemctl disable --now lab-faults-v2.service >/dev/null 2>&1 || true
-rm -f /etc/systemd/system/lab-faults-v2.service /usr/local/sbin/lab-faults-v2.sh
+systemctl disable --now lab-faults-v2.service plant-segment-profile.service >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/lab-faults-v2.service /usr/local/sbin/lab-faults-v2.sh \
+      /etc/systemd/system/plant-segment-profile.service /usr/local/sbin/plant-segment-profile.sh
 systemctl daemon-reload >/dev/null 2>&1 || true
 
 # Fault 1 residue: the dedicated nft table, or the iptables fallback chain.
@@ -262,6 +263,7 @@ tc qdisc del dev eth1 root >/dev/null 2>&1 || true
 # and keys the policy rule on the mark, so the mark table must go too.
 if command -v nft >/dev/null 2>&1; then
     nft delete table ip lab_mangle >/dev/null 2>&1 || true
+    nft delete table ip plant_mark >/dev/null 2>&1 || true
 fi
 sysctl -w net.ipv4.conf.all.src_valid_mark=0  >/dev/null 2>&1 || true
 sysctl -w net.ipv4.conf.eth1.src_valid_mark=0 >/dev/null 2>&1 || true

@@ -403,6 +403,9 @@ elif [ "$SMALL_OK" -eq 0 ]; then
     echo "    NOTE: small probe also failed. Expected if the peer has not been"
     echo "          broken yet, or is still booting. Re-check once BOTH roles"
     echo "          have run break.sh."
+elif [ "$ROLE" = "a" ]; then
+    echo "    NOTE: large probe succeeded. Expected on role a: the peer is broken by the"
+    echo "          role b run that follows. deploy.sh verify checks the end state."
 else
     echo "    WARNING: large probe SUCCEEDED - fault 3 is not black-holing."
     echo "             Oversized packets are getting through (fragmentation?)."
@@ -444,21 +447,33 @@ else
     GUARD_FAIL=1
 fi
 
-if grep -qF "via ${MGMT_GW}" <<< "$DEFAULT_ROUTE_STATE"; then
-    echo "[OK]   default route via ${MGMT_GW} present"
+# Same contract as the host-side assert_mgmt_intact: EXACTLY ONE IPv4 default
+# route, and it is via ${MGMT_GW} dev ${MGMT_IF}. A substring test passes as
+# soon as one matching default exists, which says nothing about a SECOND default
+# (say via tun0 or eth1 with a lower metric) that would win and sever SSH.
+DEF_COUNT=0; DEF_BAD=""
+while IFS= read -r DEF_LINE; do
+    case "$DEF_LINE" in
+        default*)
+            DEF_COUNT=$((DEF_COUNT + 1))
+            DEF_GW=""; DEF_DEV=""; set -- $DEF_LINE
+            while [ $# -gt 0 ]; do
+                case "$1" in via) DEF_GW="${2:-}" ;; dev) DEF_DEV="${2:-}" ;; esac
+                shift
+            done
+            if [ "$DEF_GW" != "$MGMT_GW" ] || [ "$DEF_DEV" != "$MGMT_IF" ]; then
+                DEF_BAD="${DEF_BAD} [gw=${DEF_GW} dev=${DEF_DEV}]"
+            fi
+            ;;
+    esac
+done <<< "$DEFAULT_ROUTE_STATE"
+if [ "$DEF_COUNT" -eq 1 ] && [ -z "$DEF_BAD" ]; then
+    echo "[OK]   exactly one default route, via ${MGMT_GW} dev ${MGMT_IF}"
 else
-    echo "[FAIL] default route via ${MGMT_GW} is MISSING"
+    echo "[FAIL] expected exactly 1 default via ${MGMT_GW} dev ${MGMT_IF}; found ${DEF_COUNT}${DEF_BAD:+ (bad:${DEF_BAD})}"
     sed 's/^/       /' <<< "$DEFAULT_ROUTE_STATE"
     GUARD_FAIL=1
 fi
-
-# Extra paranoia: the default route must not have been hijacked onto the tunnel.
-#
-# Checking ONLY `ip route show default` would miss the standard hijack. OpenVPN's
-# redirect-gateway does not replace the default route - it installs the split
-# pair 0.0.0.0/1 + 128.0.0.0/1 through the tunnel, which outrank the default by
-# prefix length while never appearing in `ip route show default` at all. Match
-# all three forms against the full table.
 if grep -qE '^(0\.0\.0\.0/1|128\.0\.0\.0/1|default)[[:space:]].*dev (tun|tap)[0-9]' <<< "$ALL_ROUTE_STATE"; then
     echo "[FAIL] a default-equivalent route points at a tunnel interface - lifeline at risk"
     grep -E '^(0\.0\.0\.0/1|128\.0\.0\.0/1|default)[[:space:]]' <<< "$ALL_ROUTE_STATE" | sed 's/^/       /'
@@ -495,5 +510,14 @@ else
     echo "Faults applied on role '${ROLE}': NONE (check the warnings above)"
 fi
 echo "Management lifeline verified intact."
-echo "Reset at any time with: bash setup.sh ${ROLE}"
+echo "Reset at any time with: deploy.sh reset lab2 (on the Proxmox host)"
+# Exit non-zero unless every fault this role owns took effect and the tunnel is up
+# (callers use the exit code to refuse snapshotting an un-armed lab).
+case "$ROLE" in a) WANT="1 3" ;; b) WANT="2 3" ;; esac
+MISSING=""
+for w in $WANT; do case " $APPLIED " in *" $w "*) : ;; *) MISSING="${MISSING} $w" ;; esac; done
+if [ -n "$MISSING" ] || [ "$TUNNEL_GREEN" -ne 1 ]; then
+    echo "NOT correctly armed: missing fault(s):${MISSING:- none}; tunnel service green=${TUNNEL_GREEN}" >&2
+    exit 1
+fi
 exit 0

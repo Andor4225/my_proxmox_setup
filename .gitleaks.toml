@@ -23,4 +23,6 @@ regexes = [
   # The canonical public jwt.io HS256 demo token, used as a decoy in linux-privesc.
   # Matched on its fixed demo signature so this can't allowlist an arbitrary JWT.
   '''SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c''',
+  # SHA-256 of the generated FAE lab 3 auth log (fae/verify.sh L3_SHA_AUTH), not a secret
+  '''6ad1cd582bb76058c6b2e10237ed4c56ca72b28d5ddf8b187afb16378920384c''',
 ]

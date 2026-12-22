@@ -11,6 +11,9 @@ QUEUE          : Network Operations -> Field Services
 REPORTER       : Marcus Feld, Site Operations Lead - Site B (Distribution)
 CONTACT        : ext. 5108 / mfeld@northstar-logistics.example
 ASSIGNED TO    : (you)
+OBJECTIVE      : Restore usable inter-site service over a site-to-site VPN (data-plane triage)
+DIFFICULTY     : 3/5 (see README rubric)
+TIME-BOX       : 60 minutes
 
 --------------------------------------------------------------------------------
 AFFECTED SYSTEMS
@@ -44,20 +47,18 @@ USER COMPLAINT (verbatim from reporter)
   "The VPN says it is connected but nobody at Site B can actually get to
   anything at Site A.
 
-  Here is what is strange. If I ping a machine on the other side, sometimes it
-  answers just fine. Small stuff seems OK. But the second anyone tries to
-  actually USE it, it dies. Pulling up the shared drive listing works, opening
-  a file off it hangs forever. Copying a file over is the worst - it starts,
-  it looks like it is going, and then it just stops dead and eventually times
-  out. Same thing when the warehouse app tries to sync its nightly batch, it
+  From the Site B office I cannot open the shared drive at Site A, I cannot
+  reach the warehouse app server there, and a ping to a machine on that side
+  gets nothing back. The contractor who looked at it logged into the two
+  gateways and says the gateways can reach each other's tunnel address for a
+  quick test, but anything bigger than a quick test just hangs. He tried to
+  copy a file between the gateways and it starts, looks like it is going, then
+  stops dead and eventually times out. The warehouse app's nightly batch sync
   hangs partway and never finishes.
 
-  It is not a total outage, which is what is driving everybody crazy. If it
-  were just down I would understand it. It looks up. It says it is up. It is
-  not up in any way that helps anyone do their job.
-
-  I have had four people ask me this morning if the VPN is down. I do not have
-  a good answer for them."
+  It looks up. It says it is up. It is not up in any way that helps anyone do
+  their job. I have had four people ask me this morning if the VPN is down. I
+  do not have a good answer for them."
 
 --------------------------------------------------------------------------------
 SYMPTOMS OBSERVED / TRIAGE ALREADY PERFORMED BY REPORTER
@@ -66,9 +67,9 @@ SYMPTOMS OBSERVED / TRIAGE ALREADY PERFORMED BY REPORTER
     reports active (running) on both. No change to the symptoms.
   * Reporter rebooted the Site-B gateway. VPN came back up on its own and
     still reports active (running). No change to the symptoms.
-  * Small test traffic between the sites sometimes succeeds. Large transfers
-    consistently stall partway and then time out.
-  * No error is ever shown to the user - transfers hang rather than fail fast.
+  * Nothing on the far site's office network answers from the Site B office.
+  * Between the two gateways themselves, small tests answer; large transfers
+    stall partway and then time out. No error is ever shown to the user.
   * Both gateways remain fully reachable over management the entire time.
   * Reporter states nothing was changed. There was, however, an unscheduled
     carrier maintenance window on the inter-site link two nights ago.
@@ -78,8 +79,8 @@ SYMPTOMS OBSERVED / TRIAGE ALREADY PERFORMED BY REPORTER
 SCOPE OF WORK
 --------------------------------------------------------------------------------
   1. Restore full end-to-end usability between the Site-A and Site-B office
-     networks across the tunnel - not just reachability, but sustained
-     transfer of real payloads.
+     networks across the tunnel - reachability from office to office, and
+     sustained transfer of real payloads.
   2. Verify the fix survives a reboot of both gateways.
   3. Document root cause and the exact commands used, for the change record.
 
@@ -91,9 +92,6 @@ SCOPE OF WORK
 --------------------------------------------------------------------------------
 NOTES
 --------------------------------------------------------------------------------
-  "The service is running" is a statement about the service, not about the
-  path. Confirm the data plane independently of the control plane.
-
   Assume the problem may be more than one thing, and that the pieces may be
   split across the two gateways. The reporter is not a network person and
   their description reflects what they could see from the surface. Work the

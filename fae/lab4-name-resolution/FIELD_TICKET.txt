@@ -11,6 +11,9 @@ QUEUE          : Network Operations -> Field Services
 REPORTER       : Marcus Ibarra, Controls Technician - Building 7
 CONTACT        : ext. 7712 / mibarra@northstar-logistics.example
 ASSIGNED TO    : (you)
+OBJECTIVE      : Restore plant name service (DNS and DHCP triage)
+DIFFICULTY     : 3/5 (see README rubric)
+TIME-BOX       : 60 minutes
 
 --------------------------------------------------------------------------------
 AFFECTED SYSTEMS
@@ -95,8 +98,7 @@ SYMPTOMS OBSERVED / TRIAGE ALREADY PERFORMED BY REPORTER
   * Reporter's account of the exact error text is INCONSISTENT. He recalls at
     least one immediate "unknown host" style failure and at least one long
     hang. Do not rely on his recollection - reproduce it yourself and write
-    down exactly what you see, per name and per tool. The difference between
-    "answered immediately with nothing" and "never answered at all" matters.
+    down exactly what you see, per name and per tool.
   * Reporter rebooted BOTH containers. No change - the same behaviour came
     back after the reboot.
   * Reporter confirmed Container-B still has a plant segment address in the
@@ -132,16 +134,11 @@ NOTES
 --------------------------------------------------------------------------------
   Assume the problem may be more than one thing, and assume more than one box
   is involved. The reporter is a controls technician, not a network engineer;
-  his description reflects what he could see from the surface, and "it works
-  with numbers but not with names" is the single most useful sentence in this
-  ticket.
+  his description reflects what he could see from the surface.
 
   Work the layers in order. Verify each layer before you move up one. Re-test
   after every single change, and re-test from the machine that is actually
   complaining, not only from the box you are logged into.
-
-  When two tools disagree about the same question, that disagreement IS the
-  evidence. Do not average it out.
 
 ================================================================================
                         END OF TICKET  -  NSL-51907

@@ -82,6 +82,8 @@ TODO:
 
 Reminder: emergency access sequence is 7-8-9 (thousands). Don't forget!
 That hidden door saved us last time the main auth went down.
+The maint login behind it is still 'backdoor'. Its temp password is what you
+do at a door, twice, in l33t, joined with an underscore. CHANGE IT.
 
 - J.
 NOTESEOF

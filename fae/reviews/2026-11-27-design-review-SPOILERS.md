@@ -1,0 +1,40 @@
+# SPOILER APPENDIX: FAE labs review (open only after practising, or when implementing fixes)
+
+## Cross-cutting
+- README.md spoils: Lab1 "Where to start" lists `tc qdisc`, `nft list ruleset`, `dmesg`, rp_filter; Lab1 hints 1-4 name netem, martian, fwmark/table 100, sysctl.d override, ICMP-vs-TCP. Lab2 hints name `ping -M do -s`, MTU compare, ip_forward, namespaces. Lab4 "Where to start" and hints name `ss -ulnp`, nsswitch/hosts, TTL, reload-vs-restart. SOLUTIONS.md banner says "use the progressive hints in README".
+- deploy.sh `faults_live` (one signature per box): lab1:a = `tc qdisc show` grep `netem|pfifo` (note `pfifo_fast` also matches, so a default qdisc on a distro with that default would read armed after the fix); lab1:b = ICMP echo-request rule only (rp_filter/fwmark/sysctl 99-zz not checked); lab2:a = ip_forward==0 only; lab2:b = eth1 mtu 1400 only (missing route on B and the OpenVPN tun-mtu/mssfix edits unchecked); lab4:a = `listen-address=127.0.0.1` only (wrong A record, 3600 TTL file, iptables DROP unchecked); lab4:b = `plant.northstar.example` in /etc/hosts. So FIXED can show with other faults live.
+- reset_lab only asserts mgmt after rollback. Lab1/Lab4 faults re-apply at boot via lab-faults-v2.service / lab4-faults.service; if the injector fails (e.g. lab1 `rpf_sanity` triggers `rpf_revert`, or sch_netem missing on the host with pfifo fallback), the lab comes back un-armed with status... only `faults_live` would show it and reset does not call it.
+- Guests keep /root/setup.sh, /root/break.sh and /usr/local/sbin/lab-faults-v2.sh | lab4-faults.sh | lab4-net.sh | lab-netprep.sh plus units named lab-faults-v2.service, lab4-faults.service. fae has `(ALL:ALL) ALL` sudo, password `faelab123` published in README. `sudo cat /root/break.sh` shows all faults.
+- dmesg inside CT 202 returns the HOST ring buffer (nvme PCIe errors visible), so the Lab1 martian evidence trail is a shared, noisy, rate-limited host log; martians from other CTs would mix in. dmesg_restrict=1 but root works.
+- Mgmt guards: Lab1/Lab4 guard is strict (exactly one default via GW dev eth0). Lab2 break.sh guard uses `grep -qF "via 192.168.10.1"` with no single-default or dev check (host-side assert_mgmt_intact is stricter). No guard tests real reachability; Lab1 fault 2 sets `conf.all.rp_filter=1`, which is netns-wide not eth1-scoped (guarded only by `rpf_sanity` using ip route get, which is not the RPF path).
+- Lab2 role-a break.sh runs its "small OK / large fails" self-test before B is broken, so deploy prints "WARNING: large probe SUCCEEDED" on A every time. Harmless noise but trains you to ignore warnings.
+- deploy.sh line 154: `local id="$1" conf="/etc/pve/lxc/${id}.conf"` expands ${id} before assignment (SC2318). It works only because create_ct (sole caller) has `local id` visible by dynamic scope. Fix: two `local` statements. Other shellcheck warnings: unused vars (common.sh:89 i; lab2 break.sh NETPREP_UNIT, i; lab2 setup.sh SITE_GW_IP; lab3 setup.sh i), SC1010 `do` as a word in lab2 break.sh 395/398 and lab2 setup.sh 658 (inside echo text, harmless), SC2154 gen-syslog.sh:510 `val` (awk variable inside shell quoting, verify).
+
+## Lab 1 (CT 201/202), faults: A netem 100% egress loss on eth1; B strict rp_filter + nft fwmark 0x64 -> ip rule pref 100 -> table 100 `10.10.10.10 dev lo` (martians), with the decoy sysctl 60-plant-net.conf overridden by 99-zz-plant-hardening.conf; B nft `inet plant_filter` dropping echo-request from the lab subnet.
+- Ticket: the overnight file transfer succeeding gives the ICMP-vs-TCP split away; "one way worked this morning" hints at the asymmetry between fault 3 and fault 2. Ticket gives away the filtered-protocol layer.
+- Deducibility: fault 2 depends on log_martians + a host-shared dmesg (above). Requires `ip rule` + `nft` tool classes beyond the README's own tool list; reasonable but hardest in the set. Fault order: A's egress loss masks everything, fine.
+- Persistence is the lab-owned injector unit: a correct fix of the config source (sysctl.d, nft) is re-broken at reboot until lab-faults-v2.service is disabled. A real customer box has no such unit. SOLUTIONS "Verify" says to disable it, i.e. hidden knowledge not deducible from the symptom.
+- break-v1.sh remains in the repo and in /root/fae on pve (not pushed to guests). setup.sh clears both v1 and v2 residue, so setup+break is idempotent. No tests.
+- SOLUTIONS first line of table says fault 3 found with `tc qdisc show`; design-spec still lists v1 faults (netmask, bogus next-hop, ARP).
+
+## Lab 2 (CT 203/204), faults: A ip_forward=0 (99-zz-lab-tuning.conf); B far-LAN route deleted + openvpn `route` line commented; both tun-mtu 1500 / mssfix 0 / mtu-disc yes + B eth1 mtu 1400.
+- Ticket symptom inconsistency: with forwarding off on A and no route on B, no LAN-to-LAN traffic works at all, yet the ticket says "pulling up the shared drive listing works" and small pings sometimes answer. Only the MTU fault matches the narrative; the other two are discoverable only after the MTU fix. Also the NOTES line "service is running is a statement about the service" coaches away from the red herring.
+- Persistence is config-based (sysctl.d, openvpn.conf, /etc/lab-vpn/eth1.mtu read by lab-netprep): realistic. Good.
+- MTU fault: deducible with `ping -M do -s`; B-side eth1 mtu 1400 vs A 1500 is visible with `ip link`. Pass.
+- Guard weaker than host-side (above); warning noise on role a (above).
+
+## Lab 3 (CT 205)
+- Build exercise, deterministic (GEN_SEED 20260704, awk srand). design-spec says 10,000 lines, README says 11,000+. No answer key: SOLUTIONS has only the full reference parser (spoils the whole exercise), no expected class counts/burst windows/malformed count, so the learner cannot check results without reading the solution.
+- Hint ladder for method: README "Suggested progression" is the only guidance; nothing for stuck points like the year/gz ordering.
+
+## Lab 4 (CT 206/207), faults: A dnsmasq `listen-address=127.0.0.1` + iptables DROP 53 from eth1 (udp+tcp); B stale /etc/hosts hmi -> 10.40.40.199 (re-planted at boot by lab4-faults.service because PVE rewrites /etc/hosts on start); A wrong A record controller-a -> 10.40.40.77 plus 90-plant-cache.conf local-ttl/neg-ttl 3600.
+- Hidden fourth effect: the faulted 10-lab-plant.conf also writes `no-dhcp-interface=eth1`, removing DHCP service on the lab segment. Ticket scope item 2 ("confirm B still gets its address automatically") and the SOLUTIONS fix ("restore interface scoping + the DHCP range (see the baseline in setup.sh)") require reconstructing config from setup.sh, which violates "no hidden knowledge". A learner who only deletes the listen-address line leaves DHCP dead; the existing lease masks it until expiry/reboot. SOLUTIONS should give the full baseline conf or the lab should not alter the DHCP stanza.
+- Ticket: "it works with numbers but not names is the single most useful sentence" and the immediate-vs-hang recollection point straight at DNS and at fault classes. Remembered "immediate unknown host" fits no current fault (hmi returns a wrong address, others time out) so it is a pure red herring; fine but undocumented.
+- Persistence for fault 2 is the lab-owned injector unit (lab4-faults.service); SOLUTIONS mentions it only as a note. Fault 1's iptables DROP also lives only in the injector (nothing in a normal config).
+- faults_live lab4:b matches any /etc/hosts line containing the zone, which the learner could legitimately keep.
+
+## Design-spec staleness
+design-spec.md: "Three isolated labs", only vmbr1/vmbr2, CT 201-205, Lab1 faults = v1 (netmask/next-hop/ARP), no Lab4 (CT 206/207, vmbr3), no `keys`/`status` semantics. README and deploy.sh are current. LAB_IDS in common.sh covers 201-207.
+
+## Repo vs deployed
+All files identical except README.md (deployed has an extra "Adding your Ubuntu laptop's key" subsection, repo removed it) and SOLUTIONS.md (one note reworded: "Reverse Path Forwarding (RPF)" vs "RPF"). Repo copies are newer (2026-07-23 vs 2026-07-21 on pve).

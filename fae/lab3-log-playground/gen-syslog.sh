@@ -27,10 +27,10 @@
 #     auth.log is emitted with an epoch key, sorted numerically, then the key is
 #     stripped — because sorting "Jul  4 09:00:00" as TEXT is wrong (day field
 #     is space-padded, months are not lexicographically ordered).
-#   * Deterministic-ish: srand(SEED) means the same seed on the same awk
-#     implementation reproduces the same logs. mawk (Debian default) and gawk
-#     have different PRNGs, so output is stable per-machine, not across
-#     machines. That is fine for a lab; override with GEN_SEED= if desired.
+#   * Deterministic: a portable LCG (see useed/urand in funcs.awk) replaces awk's
+#     rand()/srand(), so one seed yields byte-identical logs on mawk, gawk and any
+#     machine. The lab3 answer key in SOLUTIONS.md depends on that. Override with
+#     GEN_SEED= to reshuffle (which invalidates the key).
 #
 # NETWORK SAFETY
 #   This script writes files under /var/log and NOTHING ELSE. It never touches
@@ -118,11 +118,26 @@ function ts(t,    d, rem, h, m, s, mo, dom) {
     return sprintf("%s %2d %02d:%02d:%02d", mname[mo], dom, h, m, s)
 }
 
+# --- portable PRNG -----------------------------------------------------------
+# awk's own rand()/srand() differ between mawk and gawk (and between mawk
+# builds), so the same seed gave different datasets on different machines and the
+# lab3 answer key could not be written down. This is a Park-Miller "MINSTD" LCG
+# (x = 48271 * x mod 2^31-1). The product stays below 2^53, so it is exact in an
+# awk double: every awk implementation emits byte-identical data for a seed.
+function useed(s,    i) {
+    RSTATE = (s % 2147483646) + 1
+    for (i = 0; i < 8; i++) urand()       # burn-in: small seeds start correlated
+}
+function urand() {
+    RSTATE = (RSTATE * 48271) % 2147483647
+    return RSTATE / 2147483647
+}
+
 # --- small random helpers ----------------------------------------------------
-function rnd(lo, hi) { return lo + int(rand() * (hi - lo + 1)) }
+function rnd(lo, hi) { return lo + int(urand() * (hi - lo + 1)) }
 
 # split() produces 1-based arrays, hence the 1+ offset.
-function pick(arr, n) { return arr[1 + int(rand() * n)] }
+function pick(arr, n) { return arr[1 + int(urand() * n)] }
 
 # Documentation/TEST-NET ranges only (RFC 5737). Never bake a real routable IP
 # into a teaching artifact — a candidate might reflexively try to contact it.
@@ -137,7 +152,7 @@ function lanip() { return sprintf("10.20.%d.%d", rnd(0, 20), rnd(2, 250)) }
 
 function ruser(    u, n) {
     n = split("admin root oracle postgres test ubuntu deploy git jenkins pi guest backup svc_scan", u, " ")
-    return u[1 + int(rand() * n)]
+    return u[1 + int(urand() * n)]
 }
 
 # expand() substitutes tokens so no two emitted lines look copy-pasted:
@@ -370,7 +385,7 @@ function malformed_line(n,    r) {
 
 BEGIN {
     init_cal(); init_noise(); init_errors()
-    srand(seed)
+    useed(seed)
     HOST = host
     plan_bursts()
     if (malformed) plan_malformed()
@@ -403,7 +418,7 @@ BEGIN {
                     winrec = nstart[k] " " t " " rip()
                     print winrec > nicfile
                 }
-            } else if (rand() < 0.35) {
+            } else if (urand() < 0.35) {
                 line = err_line(bc[k])
             } else {
                 line = pick(NOISE, NNOISE)
@@ -466,7 +481,7 @@ function init_auth() {
 
 BEGIN {
     init_cal(); init_auth()
-    srand(seed + 7)
+    useed(seed + 7)
     HOST = host
 
     # --- read the NIC-flap windows produced by the syslog pass ---------------
@@ -563,7 +578,7 @@ awk -f "$WORK/funcs.awk" -f "$WORK/bulk.awk" \
     </dev/null > "$WORK/syslog.1"
 ROT_RC=$?
 
-gzip -c "$WORK/syslog.1" > "$WORK/syslog.1.gz"
+gzip -n -c "$WORK/syslog.1" > "$WORK/syslog.1.gz"
 GZ_RC=$?
 
 # =============================================================================
@@ -579,7 +594,7 @@ awk -f "$WORK/funcs.awk" -f "$WORK/auth.awk" \
     -v nicfile="$NICFILE" \
     -v span="$SPAN" \
     -v normal="$AUTH_NORMAL" \
-    </dev/null | sort -n | cut -f2- > "$WORK/auth.log"
+    </dev/null | LC_ALL=C sort -n | cut -f2- > "$WORK/auth.log"
 AUTH_RC=$?   # NOTE: this is the awk status ONLY because `set -o pipefail` is
              # active above; without it this would capture cut's status. (M4)
 

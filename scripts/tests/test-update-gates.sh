@@ -122,6 +122,77 @@ else
   echo "SKIP  live-mount case (not on the Proxmox host)"
 fi
 
+# ---------------- health-check gate: log isolation (Pi monitor race) ----------------
+# The Pi polls backup-health-check.service and reads the LATEST START block of
+# /var/log/backup-health-check.log. The updater's own pre-flight health run must
+# not append to that file, or the Pi can alert on the updater's block. The real
+# gate block is extracted by its comment markers; HEALTH_CHECK is a fake that
+# logs to ${BHC_LOG:-<sandbox default log>} (the default stands in for the live log).
+gate_src=$(awk '/^# Backup health/ {p=1} p {print} p && /^fi$/ {done=1; exit} END {exit !done}' "$UPD") \
+  || { echo "health gate block not closed by a column-0 fi"; exit 2; }
+[ -n "$gate_src" ] || { echo "cannot extract health gate"; exit 2; }
+DEF_HLOG="$SB/default-health.log"
+FAKE_BHC="$SB/fake-bhc.sh"; FAKE_RC=0
+cat > "$FAKE_BHC" <<'EOF'
+#!/bin/bash
+[ "${BHC_SKIP_UPDATER_CHECK:-0}" = 1 ] || echo "NOSKIP" >> "${BHC_LOG:-$DEF_HLOG_PATH}"
+echo "START fake" >> "${BHC_LOG:-$DEF_HLOG_PATH}"
+exit "${FAKE_RC:-0}"
+EOF
+chmod +x "$FAKE_BHC"
+gate() { # gate <fake-rc> <upd-log> [health-check-path] -> prints "<rc>|<last upd-log line>"
+  : > "$2"; rm -f "$DEF_HLOG"
+  (
+    export DEF_HLOG_PATH="$DEF_HLOG" FAKE_RC="$1"
+    LOG="$2"; HEALTH_CHECK="${3-$FAKE_BHC}"
+    log() { echo "$*" >> "$LOG"; }; ok() { log "[OK] $*"; }; warn() { log "[WARN] $*"; }
+    bad() { log "[FAIL] $*"; }; fatal() { bad "$1"; exit "${2:-1}"; }
+    eval "$gate_src"
+  ) 2>/dev/null
+  echo "$?|$(tail -1 "$2")"
+}
+UL="$SB/gate-upd.log"
+r=$(gate 0 "$UL")
+expect "gate: healthy run passes" 0 "${r%%|*}"
+if [ ! -e "$DEF_HLOG" ]; then pass "gate: updater health run does NOT write the default health log (Pi race)"; else fail "gate: updater health run wrote the default backup-health-check log"; fi
+if grep -q 'NOSKIP' "$UL"; then fail "gate: BHC_SKIP_UPDATER_CHECK=1 not passed to the health run"; else pass "gate: updater health run skips the updater check (no deadlock)"; fi
+if grep -q 'START fake' "$UL"; then pass "gate: updater health run is logged to the updater's own log"; else fail "gate: health run output not in the updater log"; fi
+r=$(gate 2 "$UL")
+expect "gate: failing health check -> updater refuses (rc 1, fail closed)" 1 "${r%%|*}"
+case "$r" in *"/var/log/backup-health-check.log"*) fail "gate: fatal message still points at the Pi-polled log";; *"$UL"*) pass "gate: fatal message points at the updater log";; *) fail "gate: fatal message names no log: $r";; esac
+if [ ! -e "$DEF_HLOG" ]; then pass "gate: failing run also kept out of the default log"; else fail "gate: failing run wrote the default log"; fi
+# Fail closed when the gate itself cannot run (decided 2026-12-01): the updater used
+# to warn "skipping backup health gate" and upgrade anyway.
+r=$(gate 0 "$UL" "$SB/no-such-bhc.sh")
+expect "gate: health script MISSING -> updater refuses (rc 1)" 1 "${r%%|*}"
+case "$r" in *"[FAIL]"*"missing or not an executable"*) pass "gate: missing script -> [FAIL] naming the cause";; *) fail "gate: missing script message: $r";; esac
+case "$r" in *"[WARN]"*) fail "gate: missing script still only warns";; *) pass "gate: missing script is not downgraded to a warning";; esac
+NX="$SB/not-exec-bhc.sh"; cp "$FAKE_BHC" "$NX"; chmod 644 "$NX"
+r=$(gate 0 "$UL" "$NX")
+expect "gate: health script present but NOT executable -> refuses (rc 1)" 1 "${r%%|*}"
+if [ ! -e "$DEF_HLOG" ] && ! grep -q 'START fake' "$UL"; then pass "gate: non-executable script was not run"; else fail "gate: non-executable script ran"; fi
+mkdir -p "$SB/dir-bhc"
+r=$(gate 0 "$UL" "$SB/dir-bhc")
+expect "gate: health path is a DIRECTORY (passes -x) -> refuses (rc 1)" 1 "${r%%|*}"
+r=$(gate 0 "$UL" "")
+expect "gate: empty health path -> refuses (rc 1)" 1 "${r%%|*}"
+r=$(gate 0 "$UL")
+expect "gate: control - healthy executable script still passes" 0 "${r%%|*}"
+# --dry-run: the gate must sit BEFORE the dry-run exit so a dry run reports the
+# same failure (exit 1) and changes nothing.
+gl=$(grep -n '^if \[ ! -f "\$HEALTH_CHECK" \]' "$UPD" | head -1 | cut -d: -f1)
+dl=$(grep -n '^if \[ "\$DRY_RUN" = 1 \]; then' "$UPD" | head -1 | cut -d: -f1)
+if [ -n "$gl" ] && [ -n "$dl" ] && [ "$gl" -lt "$dl" ]; then pass "gate: runs before the --dry-run exit (dry run fails the same way)"; else fail "gate: not ahead of the dry-run exit (gate=$gl dry=$dl)"; fi
+: > "$UL"
+# Real script, sandbox updater log: START block lands there, default untouched.
+: > "$UL"
+REAL_SHIM="$SB/real-bhc.sh"; printf '#!/bin/bash\nexec bash %q\n' "$BHC" > "$REAL_SHIM"; chmod +x "$REAL_SHIM"
+( LOG="$UL"; HEALTH_CHECK="$REAL_SHIM"
+  log() { echo "$*" >> "$LOG"; }; ok() { log "[OK] $*"; }; warn() { log "[WARN] $*"; }
+  bad() { log "[FAIL] $*"; }; fatal() { bad "$1"; exit 1; }
+  BHC_UPDATE_MARKER="$SB/none" eval "$gate_src" ) >/dev/null 2>&1
+if grep -q 'backup health check START' "$UL"; then pass "gate: real health check output reaches the updater log"; else fail "gate: real health check wrote nothing to the updater log"; fi
+
 # ---------------- check_updater ----------------
 CU_LOG="$SB/cu.log"
 log()  { echo "$*" >> "$CU_LOG"; }

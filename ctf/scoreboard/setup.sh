@@ -42,11 +42,65 @@ cat > "${APP_DIR}/app.py" << 'PYEOF'
 import os
 import sqlite3
 import hashlib
+import hmac
+import threading
+import time
+from collections import deque
 from datetime import datetime
 from flask import Flask, render_template, request, jsonify
 
 app = Flask(__name__)
 DB_PATH = "/opt/scoreboard/ctf.db"
+ADMIN_FILE = "/opt/scoreboard/admin.token"  # 0600, written by setup.sh, never served
+
+# /submit rate limit: per client IP, sliding window (in-memory; the service
+# runs ONE gunicorn worker process so the limit is not multiplied).
+RATE_LIMIT = 10
+RATE_WINDOW = 60.0
+_hits = {}
+_hits_lock = threading.Lock()
+_LOOPBACK = ("127.0.0.1", "::1")
+
+
+def client_ip():
+    """Real client address. nginx (same host, the only way in from the network)
+    overwrites X-Real-IP with the true peer; gunicorn listens on 127.0.0.1 only."""
+    if request.remote_addr in _LOOPBACK:
+        xr = request.headers.get("X-Real-IP", "").strip()
+        if xr:
+            return xr
+    return request.remote_addr or "unknown"
+
+
+def rate_limited(ip):
+    now = time.monotonic()
+    with _hits_lock:
+        dq = _hits.setdefault(ip, deque())
+        while dq and now - dq[0] > RATE_WINDOW:
+            dq.popleft()
+        if len(dq) >= RATE_LIMIT:
+            return True
+        dq.append(now)
+        if len(_hits) > 5000:  # bound memory: drop idle entries
+            for k in [k for k, v in _hits.items() if not v or now - v[-1] > RATE_WINDOW]:
+                _hits.pop(k, None)
+            if len(_hits) > 20000:  # still flooded: hard cap, reset
+                _hits.clear()
+    return False
+
+
+def admin_ok():
+    if request.remote_addr not in _LOOPBACK or client_ip() not in _LOOPBACK:
+        return False
+    supplied = request.headers.get("X-Admin-Token", "")
+    try:
+        with open(ADMIN_FILE, "r") as fh:
+            expected = fh.read().strip()
+    except OSError:
+        return False
+    if not expected or not supplied:
+        return False
+    return hmac.compare_digest(supplied.encode(), expected.encode())
 
 # ---------------------------------------------------------------------------
 # Flag definitions
@@ -63,9 +117,9 @@ CHALLENGES = {
             "Sometimes the database speaks if you ask nicely",
         ],
         "flags": [
-            {"flag": "FLAG{sql_1nj3ct10n_m4st3r_2024}", "difficulty": "Easy",   "points": 100, "label": "SQL Injection"},
-            {"flag": "FLAG{st0r3d_xss_c00k13_th13f}",   "difficulty": "Medium", "points": 200, "label": "Stored XSS"},
-            {"flag": "FLAG{ssrf_1nt3rn4l_s3rv1c3_pwn3d}","difficulty": "Hard",   "points": 300, "label": "SSRF"},
+            {"flag": "FLAG{dwv_51svohcru_4axvfp_end1}", "difficulty": "Easy",   "points": 100, "label": "SQL Injection"},
+            {"flag": "FLAG{rtpztv_rv9_rvxx19_03yfz}",   "difficulty": "Medium", "points": 200, "label": "Stored XSS"},
+            {"flag": "FLAG{qvyv_m8ejdee1_jp7szk7_a7euz}","difficulty": "Hard",   "points": 300, "label": "SSRF"},
         ],
     },
     "privesc": {
@@ -123,22 +177,23 @@ CHALLENGES = {
 # Build a quick lookup: flag_text -> metadata
 FLAG_LOOKUP = {}
 for cat_id, cat in CHALLENGES.items():
-    for f in cat["flags"]:
+    for n, f in enumerate(cat["flags"], 1):
         FLAG_LOOKUP[f["flag"]] = {
+            "fid": "%s-%d" % (cat_id, n),
             "category": cat_id,
             "label": f["label"],
             "difficulty": f["difficulty"],
             "points": f["points"],
         }
 
-TOTAL_POSSIBLE = sum(f["points"] for f in FLAG_LOOKUP.values())  # 2500
+TOTAL_POSSIBLE = sum(f["points"] for f in FLAG_LOOKUP.values())  # 2600
 
 # ---------------------------------------------------------------------------
 # Database helpers
 # ---------------------------------------------------------------------------
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -162,13 +217,16 @@ def init_db():
 
 def get_captures():
     conn = get_db()
-    rows = conn.execute("SELECT * FROM captures ORDER BY captured_at ASC").fetchall()
+    rows = conn.execute("SELECT id, category, label, difficulty, points, captured_at FROM captures ORDER BY captured_at ASC").fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
 
 def get_captured_flags():
-    return {c["flag"] for c in get_captures()}
+    conn = get_db()
+    rows = conn.execute("SELECT flag FROM captures").fetchall()
+    conn.close()
+    return {r["flag"] for r in rows}
 
 
 def get_total_score():
@@ -200,8 +258,13 @@ def index():
 
 @app.route("/submit", methods=["POST"])
 def submit_flag():
+    if rate_limited(client_ip()):
+        resp = jsonify({"success": False, "message": "Too many submissions. Slow down."})
+        resp.headers["Retry-After"] = str(int(RATE_WINDOW))
+        return resp, 429
     data = request.get_json(silent=True) or {}
-    flag = data.get("flag", "").strip()
+    flag = data.get("flag", "") if isinstance(data, dict) else ""
+    flag = flag.strip() if isinstance(flag, str) else ""
 
     if not flag:
         return jsonify({"success": False, "message": "No flag provided."}), 400
@@ -218,11 +281,15 @@ def submit_flag():
         return jsonify({"success": False, "message": f"Flag already captured: {meta['label']}"}), 200
 
     now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-    conn.execute(
+    try:
+      conn.execute(
         "INSERT INTO captures (flag, category, label, difficulty, points, captured_at) VALUES (?,?,?,?,?,?)",
         (flag, meta["category"], meta["label"], meta["difficulty"], meta["points"], now),
-    )
-    conn.commit()
+      )
+      conn.commit()
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify({"success": False, "message": f"Flag already captured: {meta['label']}"}), 200
 
     new_score = conn.execute("SELECT COALESCE(SUM(points),0) AS total FROM captures").fetchone()["total"]
     captured_count = conn.execute("SELECT COUNT(*) AS cnt FROM captures").fetchone()["cnt"]
@@ -232,7 +299,7 @@ def submit_flag():
         "success": True,
         "message": f"+{meta['points']}pts - {meta['label']} ({meta['difficulty']})",
         "category": meta["category"],
-        "flag": flag,
+        "fid": meta["fid"],
         "points": meta["points"],
         "score": new_score,
         "captured_count": captured_count,
@@ -241,6 +308,8 @@ def submit_flag():
 
 @app.route("/reset", methods=["POST"])
 def reset_progress():
+    if not admin_ok():
+        return jsonify({"success": False, "message": "Forbidden."}), 403
     conn = get_db()
     conn.execute("DELETE FROM captures")
     conn.commit()
@@ -266,7 +335,7 @@ def status():
 init_db()
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="127.0.0.1", port=5000, debug=False)
 PYEOF
 
 # -----------------------------------------------------------
@@ -609,7 +678,7 @@ cat > "${APP_DIR}/templates/index.html" << 'HTMLEOF'
       <div class="card-desc">{{ ch.description }}</div>
 
       {% for f in ch.flags %}
-      <div class="flag-row" data-flag="{{ f.flag }}">
+      <div class="flag-row" data-fid="{{ ch.id }}-{{ loop.index }}">
         {% if f.flag in captured %}
         <span class="flag-icon captured">&#10003;</span>
         {% else %}
@@ -635,8 +704,7 @@ cat > "${APP_DIR}/templates/index.html" << 'HTMLEOF'
 
   <!-- Footer -->
   <div class="footer-row">
-    <span class="meta">Proxmox CTF Lab &mdash; 4 categories &middot; 13 flags &middot; 2500 pts</span>
-    <button class="btn btn-danger" id="resetBtn">Reset Progress</button>
+    <span class="meta">Proxmox CTF Lab &mdash; 4 categories &middot; 13 flags &middot; 2600 pts</span>
   </div>
 
 </div>
@@ -649,7 +717,6 @@ cat > "${APP_DIR}/templates/index.html" << 'HTMLEOF'
   const scoreVal = document.getElementById("scoreVal");
   const flagsVal = document.getElementById("flagsVal");
   const progBar  = document.getElementById("progressBar");
-  const resetBtn = document.getElementById("resetBtn");
   const TOTAL    = {{ total_possible }};
   const TOTAL_F  = {{ total_flags }};
 
@@ -680,7 +747,7 @@ cat > "${APP_DIR}/templates/index.html" << 'HTMLEOF'
         progBar.style.width = ((d.score / TOTAL) * 100).toFixed(1) + "%";
 
         /* Update the specific flag row */
-        var rows = document.querySelectorAll('.flag-row[data-flag="' + CSS.escape(d.flag) + '"]');
+        var rows = document.querySelectorAll('.flag-row[data-fid="' + CSS.escape(d.fid) + '"]');
         rows.forEach(function(row){
           var icon = row.querySelector(".flag-icon");
           if(icon){ icon.innerHTML = "&#10003;"; icon.className = "flag-icon captured"; }
@@ -700,19 +767,6 @@ cat > "${APP_DIR}/templates/index.html" << 'HTMLEOF'
         flagIn.value = "";
       } else {
         showToast(d.message, d.message.indexOf("already") !== -1 ? "info" : "error");
-      }
-    })
-    .catch(function(){ showToast("Network error", "error"); });
-  });
-
-  resetBtn.addEventListener("click", function(){
-    if(!confirm("Reset all progress? This cannot be undone.")) return;
-    fetch("/reset", {method:"POST"})
-    .then(function(r){ return r.json(); })
-    .then(function(d){
-      if(d.success){
-        showToast(d.message, "info");
-        setTimeout(function(){ location.reload(); }, 800);
       }
     })
     .catch(function(){ showToast("Network error", "error"); });
@@ -737,7 +791,7 @@ After=network.target
 User=${APP_USER}
 Group=${APP_USER}
 WorkingDirectory=${APP_DIR}
-ExecStart=${VENV_DIR}/bin/gunicorn --workers 2 --bind 127.0.0.1:5000 app:app
+ExecStart=${VENV_DIR}/bin/gunicorn --workers 1 --threads 4 --bind 127.0.0.1:5000 app:app
 Restart=always
 RestartSec=3
 
@@ -773,12 +827,22 @@ ln -sf /etc/nginx/sites-available/scoreboard /etc/nginx/sites-enabled/scoreboard
 # -----------------------------------------------------------
 # 7. Fix permissions and start services
 # -----------------------------------------------------------
+echo "[*] Ensuring admin credential file (kept if it exists)..."
+ADMIN_FILE="${APP_DIR}/admin.token"
+if [ -L "${ADMIN_FILE}" ]; then echo "refusing: ${ADMIN_FILE} is a symlink" >&2; exit 1; fi
+if [ -z "$({ tr -d '[:space:]' < "${ADMIN_FILE}"; } 2>/dev/null)" ]; then
+    (umask 077 && "${VENV_DIR}/bin/python" -c 'import secrets;print(secrets.token_urlsafe(32))' > "${ADMIN_FILE}")
+fi
+chmod 600 "${ADMIN_FILE}"
+
 echo "[*] Setting permissions..."
 chown -R "${APP_USER}:${APP_USER}" "${APP_DIR}"
+chmod 600 "${ADMIN_FILE}"
 
 echo "[*] Starting services..."
 systemctl daemon-reload
-systemctl enable --now scoreboard.service
+systemctl enable scoreboard.service
+systemctl restart scoreboard.service   # a re-run must load the new app.py and unit
 systemctl restart nginx
 systemctl enable nginx
 
@@ -795,5 +859,5 @@ echo "  App directory:   ${APP_DIR}"
 echo "  Database:        ${DB_PATH}"
 echo "  Service:         systemctl status scoreboard"
 echo ""
-echo "  Total flags: 13  |  Total points: 2500"
+echo "  Total flags: 13  |  Total points: 2600"
 echo ""

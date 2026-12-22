@@ -1,0 +1,4 @@
+- Old bug: /preview did open() on file:// paths as ctfapp; app.py held the cookie flag, internal_service.py held the SSRF flag, the DB was readable: all reachable that way.
+- Unfixed cross-exercise shortcut: SQLi auth bypass as admin makes the app set the admin cookie, which carries the XSS flag, so SQLi also yields the XSS flag. There is no admin bot, so real XSS cookie theft is impossible. Needs a redesign (admin bot visiting /guestbook, cookie set only for that bot); not done.
+- SQLi still lets the player read the users table (intended), including the flag_reader row.
+- Hosts are unrestricted in /preview (127.0.0.1, [::1], 0x7f000001 all work): intended SSRF.

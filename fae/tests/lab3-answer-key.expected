@@ -1,0 +1,49 @@
+LINES  syslog=11016 syslog.1.gz=4515 auth.log=2758
+MALFORMED (unparseable by the reference regex)  syslog=6 syslog.1.gz=9
+CLASS COUNTS (live syslog / rotated / total)
+  nic_flap     33 /    40 /    73
+  tcp_error    22 /    33 /    55
+  usb_drop     23 /    22 /    45
+  oom_disk     29 /    34 /    63
+EPISODES (gap > 900 s starts a new one; episodes of >= 3 events): class  start - end  events
+  nic_flap  Jun 28 00:26:58 - Jun 28 00:36:48    6
+  nic_flap  Jun 28 02:00:17 - Jun 28 02:15:36   12
+  nic_flap  Jun 28 04:07:09 - Jun 28 04:15:39    8
+  nic_flap  Jun 28 06:27:27 - Jun 28 06:41:03   14
+  nic_flap  Jul  4 00:43:02 - Jul  4 00:52:36    9
+  nic_flap  Jul  4 04:27:31 - Jul  4 04:35:02    8
+  nic_flap  Jul  4 10:34:35 - Jul  4 10:46:29    6
+  nic_flap  Jul  4 15:58:03 - Jul  4 16:08:43   10
+  (nic_flap: 0 stray event(s) in episodes smaller than 3, ignore)
+  tcp_error Jun 28 01:20:15 - Jun 28 01:28:02   12
+  tcp_error Jun 28 05:01:17 - Jun 28 05:06:21    7
+  tcp_error Jun 28 08:13:27 - Jun 28 08:23:53   14
+  tcp_error Jul  4 03:10:39 - Jul  4 03:15:44   12
+  tcp_error Jul  4 12:22:50 - Jul  4 12:28:17    7
+  tcp_error Jul  4 19:45:12 - Jul  4 19:50:01    3
+  (tcp_error: 0 stray event(s) in episodes smaller than 3, ignore)
+  usb_drop  Jun 28 02:47:02 - Jun 28 02:54:31    8
+  usb_drop  Jun 28 05:43:35 - Jun 28 05:49:47   10
+  usb_drop  Jun 28 09:08:47 - Jun 28 09:13:36    4
+  usb_drop  Jul  4 07:02:28 - Jul  4 07:05:55    8
+  usb_drop  Jul  4 14:09:22 - Jul  4 14:19:48   10
+  usb_drop  Jul  4 21:48:00 - Jul  4 21:56:05    5
+  (usb_drop: 0 stray event(s) in episodes smaller than 3, ignore)
+  oom_disk  Jun 28 01:17:56 - Jun 28 01:25:59    5
+  oom_disk  Jun 28 03:25:39 - Jun 28 03:38:58   17
+  oom_disk  Jun 28 05:00:43 - Jun 28 05:06:35    3
+  oom_disk  Jun 28 07:32:11 - Jun 28 07:34:23    6
+  oom_disk  Jun 28 08:15:12 - Jun 28 08:18:40    3
+  oom_disk  Jul  4 08:51:35 - Jul  4 09:00:50   16
+  oom_disk  Jul  4 17:46:25 - Jul  4 17:54:23   10
+  (oom_disk: 3 stray event(s) in episodes smaller than 3, ignore)
+AUTH FAILURES total=72
+CORRELATION: auth failures inside each link-flap episode (+/- 5 min)
+  Jun 28 00:26:58 - Jun 28 00:36:48  flaps=  6  auth_failures=  0
+  Jun 28 02:00:17 - Jun 28 02:15:36  flaps= 12  auth_failures=  0
+  Jun 28 04:07:09 - Jun 28 04:15:39  flaps=  8  auth_failures=  0
+  Jun 28 06:27:27 - Jun 28 06:41:03  flaps= 14  auth_failures=  0
+  Jul  4 00:43:02 - Jul  4 00:52:36  flaps=  9  auth_failures= 28
+  Jul  4 04:27:31 - Jul  4 04:35:02  flaps=  8  auth_failures= 13
+  Jul  4 10:34:35 - Jul  4 10:46:29  flaps=  6  auth_failures= 14
+  Jul  4 15:58:03 - Jul  4 16:08:43  flaps= 10  auth_failures= 17
